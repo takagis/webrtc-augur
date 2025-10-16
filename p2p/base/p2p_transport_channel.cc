@@ -192,6 +192,14 @@ P2PTransportChannel::P2PTransportChannel(
 
   ParseFieldTrials(field_trials);
 
+  // AUGUR field trial toggle
+  if (field_trials && field_trials->IsEnabled("WebRTC-AUGUR-Multipath")) {
+    augur_multipath_enabled_ = true;
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] Multipath Enabled";
+  } else {
+    augur_multipath_enabled_ = false;
+  }
+
   IceControllerFactoryArgs args{
       [this] { return GetState(); }, [this] { return GetIceRole(); },
       [this](const Connection* connection) {
@@ -287,6 +295,12 @@ void P2PTransportChannel::AddConnection(Connection* connection) {
 
   connections_.push_back(connection);
   ice_controller_->OnConnectionAdded(connection);
+
+  // AUGUR: track best per adapter
+  if (AugurEnabled()) {
+    AugurMaybeUpdateBestAdapterConn(connection);
+    AugurLogLinkStates("OnAdd");
+  }
 }
 
 void P2PTransportChannel::ForgetLearnedStateForConnections(
@@ -1746,6 +1760,14 @@ bool P2PTransportChannel::PruneConnections(
     return false;
   }
   for (const Connection* conn : connections) {
+    RTC_LOG(LS_INFO) << "Conn: " << conn << " type: " << conn->network()->type()
+                     << " adapter_name: " << conn->network()->name();
+    if (AugurEnabled()) {
+      if (AugurIsBestAdapterConn(conn)) {
+        RTC_LOG(LS_INFO) << "[AUGUR-LINK] Skip prune best per adapter";
+        continue;
+      }
+    }
     FromIceController(conn)->Prune();
   }
   return true;
@@ -1780,6 +1802,12 @@ void P2PTransportChannel::SwitchSelectedConnectionInternal(
     Connection* conn,
     IceSwitchReason reason) {
   RTC_DCHECK_RUN_ON(network_thread_);
+  // AUGUR: gate auto switches during lock window
+  if (AugurEnabled() && !AugurIsSwitchAllowed(conn, reason)) {
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] Switch blocked by lock window. reason="
+                     << IceSwitchReasonToString(reason);
+    return;
+  }
   // Note: if conn is NULL, the previous `selected_connection_` has been
   // destroyed, so don't use it.
   Connection* old_selected_connection = selected_connection_;
@@ -1810,6 +1838,13 @@ void P2PTransportChannel::SwitchSelectedConnectionInternal(
     }
 
     network_route_.emplace(ConfigureNetworkRoute(selected_connection_));
+    if (AugurEnabled()) {
+      RTC_LOG(LS_INFO) << "[AUGUR-LINK] RouteChanged reason="
+                       << IceSwitchReasonToString(reason)
+                       << " uses_turn="
+                       << (network_route_->local.uses_turn() ||
+                           network_route_->remote.uses_turn());
+    }
   } else {
     RTC_LOG(LS_INFO) << ToString() << ": No selected connection";
   }
@@ -1848,6 +1883,124 @@ void P2PTransportChannel::SwitchSelectedConnectionInternal(
   ice_controller_->OnConnectionSwitched(selected_connection_);
 }
 
+void P2PTransportChannel::AugurSwitchSelectedByAdapter(
+    rtc::AdapterType adapter_type) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!AugurEnabled()) {
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] disabled; ignore switch";
+    return;
+  }
+  Connection* target = nullptr;
+  if (IsWiFi(adapter_type)) target = wifi_conn_;
+  if (IsCell(adapter_type)) target = cell_conn_;
+  if (!target || !target->writable()) {
+    RTC_LOG(LS_WARNING) << "[AUGUR-LINK] switch target unavailable/won't send";
+    return;
+  }
+  if (target == selected_connection_) {
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] target already selected";
+    return;
+  }
+  RTC_LOG(LS_INFO) << "[AUGUR-LINK] Force switch to adapter=" << adapter_type;
+  SwitchSelectedConnectionInternal(target, IceSwitchReason::ICE_CONTROLLER_RECHECK);
+}
+
+void P2PTransportChannel::AugurForceSwitchWithWindow(rtc::AdapterType adapter_type,
+                                                     int window_ms) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!AugurEnabled()) return;
+  AugurSwitchSelectedByAdapter(adapter_type);
+  augur_locked_adapter_ = adapter_type;
+  // 支持永久锁定：window_ms <= 0 表示不自动解锁
+  if (window_ms > 0) {
+    augur_lock_until_ms_ = rtc::TimeMillis() + window_ms;
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] Lock enabled adapter=" << adapter_type
+                     << " window_ms=" << window_ms;
+  } else {
+    augur_lock_until_ms_ = INT64_MAX; // 视为永久
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] Lock enabled adapter=" << adapter_type
+                     << " window_ms=PERMANENT";
+  }
+}
+
+void P2PTransportChannel::AugurClearLock() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  augur_lock_until_ms_ = 0;
+  augur_locked_adapter_ = rtc::ADAPTER_TYPE_UNKNOWN;
+  RTC_LOG(LS_INFO) << "[AUGUR-LINK] Lock cleared";
+}
+
+void P2PTransportChannel::AugurMaybeUpdateBestAdapterConn(
+    Connection* connection) {
+  rtc::AdapterType t = GetAdapterTypeForConnection(connection);
+  if (IsWiFi(t)) {
+    wifi_conn_ = AugurPickBest(wifi_conn_, connection);
+  } else if (IsCell(t)) {
+    cell_conn_ = AugurPickBest(cell_conn_, connection);
+  }
+}
+
+void P2PTransportChannel::AugurMaybeDropIfDestroyed(
+    Connection* connection) {
+  if (wifi_conn_ == connection) wifi_conn_ = nullptr;
+  if (cell_conn_ == connection) cell_conn_ = nullptr;
+}
+
+bool P2PTransportChannel::AugurIsBestAdapterConn(
+    const Connection* conn) const {
+  if (!conn) return false;
+  rtc::AdapterType t = GetAdapterTypeForConnection(conn);
+  if (IsWiFi(t)) return conn == wifi_conn_ && conn->writable();
+  if (IsCell(t)) return conn == cell_conn_ && conn->writable();
+  return false;
+}
+
+Connection* P2PTransportChannel::AugurPickBest(Connection* a, Connection* b) const {
+  if (a == nullptr) return b;
+  if (b == nullptr) return a;
+  bool aw = a->writable();
+  bool bw = b->writable();
+  if (aw != bw) return aw ? a : b;
+  int ar = a->rtt_samples() > 0 ? a->rtt() : INT_MAX;
+  int br = b->rtt_samples() > 0 ? b->rtt() : INT_MAX;
+  return (ar <= br) ? a : b;
+}
+
+void P2PTransportChannel::AugurLogLinkStates(const char* tag) const {
+  if (!AugurEnabled()) return;
+  RTC_DCHECK_RUN_ON(network_thread_);
+  const Connection* const selected = selected_connection_;
+  auto log_one = [&](const char* name, const Connection* c) {
+    if (!c) {
+      RTC_LOG(LS_INFO) << "[AUGUR-LINK] " << name << "=null";
+      return;
+    }
+    RTC_LOG(LS_INFO) << "[AUGUR-LINK] " << name
+                     << " type=" << c->network()->type()
+                     << " writable=" << c->writable()
+                     << " receiving=" << c->receiving()
+                     << " rtt=" << (c->rtt_samples() > 0 ? c->rtt() : -1)
+                     << " selected=" << (c == selected)
+                     << " tag=" << tag;
+  };
+  log_one("wifi", wifi_conn_);
+  log_one("cell", cell_conn_);
+}
+
+bool P2PTransportChannel::AugurIsSwitchAllowed(Connection* target,
+                                                IceSwitchReason reason) const {
+  if (!AugurEnabled()) return true;
+  int64_t now = rtc::TimeMillis();
+  if (now > augur_lock_until_ms_) return true;
+  // Allow switches if they are to the same locked adapter or if the switch
+  // is explicitly initiated by AUGUR path (we use ICE_CONTROLLER_RECHECK tag).
+  rtc::AdapterType target_type = target ? target->network()->type()
+                                        : rtc::ADAPTER_TYPE_UNKNOWN;
+  if (target && target_type == augur_locked_adapter_) return true;
+  // Block non-AUGUR reasons during lock
+  return false;
+}
+
 int64_t P2PTransportChannel::ComputeEstimatedDisconnectedTimeMs(
     int64_t now_ms,
     Connection* old_connection) {
@@ -1874,6 +2027,8 @@ void P2PTransportChannel::UpdateTransportState() {
       selected_connection_ && (selected_connection_->writable() ||
                                PresumedWritable(selected_connection_));
   SetWritable(writable);
+  // AUGUR: auto-manage cell RTT probe timer based on writable state
+  AugurProbe_MaybeUpdateTimer();
 
   bool receiving = false;
   for (const Connection* connection : connections_) {
@@ -2087,6 +2242,64 @@ void P2PTransportChannel::OnConnectionStateChange(Connection* connection) {
   ice_controller_->OnSortAndSwitchRequest(
       IceSwitchReason::CONNECT_STATE_CHANGE);  // "candidate pair state
                                                // changed");
+
+  if (AugurEnabled()) {
+    AugurMaybeUpdateBestAdapterConn(connection);
+    AugurLogLinkStates("OnState");
+  }
+}
+void P2PTransportChannel::AugurProbe_Tick() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!AugurEnabled()) return;
+  Connection* cell = cell_conn_;
+  if (!cell || !cell->writable()) return;
+  // Prefer using existing RTT sample if available.
+  absl::optional<int> rtt_opt = cell->rtt_samples() > 0 ? absl::optional<int>(cell->rtt()) : absl::nullopt;
+  if (!rtt_opt.has_value()) {
+    // Trigger a ping; RTT will be available on response.
+    SendPingRequest(cell);
+    return;
+  }
+  double sample = static_cast<double>(*rtt_opt);
+  if (augur_cell_rtt_ema_ms_ < 0) augur_cell_rtt_ema_ms_ = sample;
+  // EMA: 0.2 * sample + 0.8 * ema
+  augur_cell_rtt_ema_ms_ = 0.2 * sample + 0.8 * augur_cell_rtt_ema_ms_;
+  // Throttle log rate to once per augur_rtt_log_interval_ms_
+  int64_t now_ms = rtc::TimeMillis();
+  if (augur_last_rtt_log_ms_ < 0 ||
+      now_ms - augur_last_rtt_log_ms_ >= augur_rtt_log_interval_ms_) {
+    augur_last_rtt_log_ms_ = now_ms;
+    RTC_LOG(LS_INFO) << "[AUGUR-RTT] cell_rtt_ms=" << *rtt_opt
+                     << " ema=" << augur_cell_rtt_ema_ms_
+                     << " selected=" << (cell == selected_connection_);
+  }
+}
+
+void P2PTransportChannel::AugurProbe_StopTimer() {
+  if (augur_probe_timer_.has_value()) {
+    augur_probe_timer_->Stop();
+    augur_probe_timer_.reset();
+  }
+}
+
+void P2PTransportChannel::AugurProbe_MaybeUpdateTimer() {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!AugurEnabled()) {
+    AugurProbe_StopTimer();
+    return;
+  }
+  const bool cell_writable = (cell_conn_ && cell_conn_->writable());
+  if (!cell_writable) {
+    AugurProbe_StopTimer();
+    return;
+  }
+  if (!augur_probe_timer_.has_value()) {
+    augur_probe_timer_ = webrtc::RepeatingTaskHandle::Start(
+        network_thread_, [this] {
+          AugurProbe_Tick();
+          return TimeDelta::Millis(augur_probe_ms_);
+        });
+  }
 }
 
 // When a connection is removed, edit it out, and then update our best
@@ -2116,6 +2329,11 @@ void P2PTransportChannel::OnConnectionDestroyed(Connection* connection) {
     // we do need to update state, because we could be switching to "failed" or
     // "completed".
     UpdateTransportState();
+  }
+
+  if (AugurEnabled()) {
+    AugurMaybeDropIfDestroyed(connection);
+    AugurLogLinkStates("OnDestroyed");
   }
 }
 
@@ -2202,8 +2420,18 @@ void P2PTransportChannel::OnReadPacket(Connection* connection,
     // Do not deliver, if packet doesn't belong to the correct transport
     // channel.
     RTC_DCHECK_NOTREACHED();
-    return;
+    if (connection->writable()) {
+    // 对蜂窝网允许通过
+    RTC_LOG(LS_INFO) << "Receiving from non-selected cellular connection: "
+                     << FindConnection(connection);
+    } else {
+      return;
+    }
   }
+    // RTC_LOG(LS_WARNING) 
+    //   << "Recv packet via conn: " << connection->ToString()
+    //   << " | type=" << connection->network()->type()
+    //   << " | selected=" << (connection == selected_connection_);
 
     // Let the client know of an incoming packet
     packets_received_++;
@@ -2216,7 +2444,7 @@ void P2PTransportChannel::OnReadPacket(Connection* connection,
 
     // May need to switch the sending connection based on the receiving media
     // path if this is the controlled side.
-    if (ice_role_ == ICEROLE_CONTROLLED && connection != selected_connection_) {
+    if (ice_role_ == ICEROLE_CONTROLLED && connection != selected_connection_ && connection->network()->type() != rtc::ADAPTER_TYPE_CELLULAR) {
       ice_controller_->OnImmediateSwitchRequest(IceSwitchReason::DATA_RECEIVED,
                                                 connection);
     }

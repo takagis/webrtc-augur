@@ -592,6 +592,15 @@ if (rtc_include_tests && !build_with_chromium) {
   rtc_test("rtc_unittests") {
     testonly = true
 
+    # 注入额外的单测源码，确保被聚合到 rtc_unittests 中
+    sources = [
+      "call/rtp_video_sender_augur_unittest.cc",
+      "call/augur_ack.h",  # header-only helper referenced by tests/impls
+      "call/augur_receiver.h",
+      "call/augur_receiver_unittest.cc",
+      "call/augur_ack_dc_bridge.h",
+    ]
+
     deps = [
       "api:compile_all_headers",
       "api:rtc_api_unittests",
@@ -604,6 +613,8 @@ if (rtc_include_tests && !build_with_chromium) {
       "api/video/test:rtc_api_video_unittests",
       "api/video_codecs/test:video_codecs_api_unittests",
       "api/voip:compile_all_headers",
+      # 显式依赖 call 以满足 rtp_video_sender_unittest 的链接
+      "call",
       "call:fake_network_pipe_unittests",
       "p2p:libstunprober_unittests",
       "p2p:rtc_p2p_unittests",

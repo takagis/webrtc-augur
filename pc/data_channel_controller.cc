@@ -21,6 +21,28 @@
 #include "rtc_base/logging.h"
 
 namespace webrtc {
+void DataChannelController::AugurAckInlineObserver::OnMessage(
+    const DataBuffer& buffer) {
+  RTC_LOG(LS_INFO) << "[AUGUR-ACK-DC] msg size=" << buffer.size()
+                   << " bin=" << buffer.binary;
+  if (!buffer.binary) {
+    return;
+  }
+  // 解析二进制批量: 重复的 (uint32_t frame_id, int64_t recv_ts_ms)
+  const uint8_t* p = buffer.data.data();
+  size_t remain = buffer.size();
+  const size_t item_size = sizeof(uint32_t) + sizeof(int64_t);
+  while (remain >= item_size) {
+    uint32_t fid;
+    int64_t ts_ms;
+    memcpy(&fid, p, sizeof(uint32_t));
+    memcpy(&ts_ms, p + sizeof(uint32_t), sizeof(int64_t));
+    p += item_size;
+    remain -= item_size;
+    RTC_LOG(LS_INFO) << "[AUGUR-ACK] fid=" << fid
+                     << " ack_ts=" << ts_ms;
+  }
+}
 
 DataChannelController::~DataChannelController() {
   RTC_DCHECK(sctp_data_channels_n_.empty())
@@ -284,7 +306,19 @@ void DataChannelController::OnDataChannelOpenMessage(
   channel_usage_ = DataChannelUsage::kInUse;
   auto proxy = SctpDataChannel::CreateProxy(channel, signaling_safety_.flag());
 
+  // Keep original order: first notify external observer
+  RTC_LOG(LS_INFO) << "[AUGUR-ACK-DC] onOpen label=" << proxy->label()
+                   << " id=" << proxy->id();
   pc_->Observer()->OnDataChannel(proxy);
+  // Then bind lightweight observer synchronously on signaling thread
+  if (proxy->label() == "augur-ack") {
+    auto obs = std::make_unique<AugurAckInlineObserver>();
+    auto* key = proxy.get();
+    augur_ack_observers_[key] = std::move(obs);
+    proxy->RegisterObserver(augur_ack_observers_[key].get());
+    RTC_LOG(LS_INFO) << "[AUGUR-ACK-DC] observer registered label="
+                     << proxy->label() << " id=" << proxy->id();
+  }
   pc_->NoteDataAddedEvent();
 
   if (ready_to_send) {

@@ -237,6 +237,29 @@ TEST(RtpVideoSenderTest, SendOnOneModule) {
             test.router()->OnEncodedImage(encoded_image, nullptr).error);
 }
 
+TEST(RtpVideoSenderTest, AugurRecordsUnackedFrameOnSend) {
+  constexpr uint8_t kPayload = 'a';
+  EncodedImage encoded_image;
+  encoded_image.SetRtpTimestamp(1);
+  encoded_image.capture_time_ms_ = 2;
+  encoded_image._frameType = VideoFrameType::kVideoFrameKey;
+  encoded_image.SetEncodedData(EncodedImageBuffer::Create(&kPayload, 1));
+
+  RtpVideoSenderTestFixture test({kSsrc1}, {kRtxSsrc1}, kPayloadType, {});
+
+  // 未激活时发送失败且不应记录
+  EXPECT_NE(EncodedImageCallback::Result::OK,
+            test.router()->OnEncodedImage(encoded_image, nullptr).error);
+  EXPECT_EQ(0u, test.router()->AugurTest_UnackedSize());
+
+  test.SetSending(true);
+  EXPECT_EQ(EncodedImageCallback::Result::OK,
+            test.router()->OnEncodedImage(encoded_image, nullptr).error);
+
+  // 发送一帧后，未确认表应至少包含1条记录
+  EXPECT_GE(test.router()->AugurTest_UnackedSize(), 1u);
+}
+
 TEST(RtpVideoSenderTest, OnEncodedImageReturnOkWhenSendingTrue) {
   constexpr uint8_t kPayload = 'a';
   EncodedImage encoded_image_1;

@@ -68,6 +68,9 @@
 #include "pc/peer_connection_message_handler.h"
 #include "pc/rtc_stats_collector.h"
 #include "pc/rtp_transceiver.h"
+#include "api/data_channel_interface.h"
+#include "absl/functional/any_invocable.h"
+#include "call/augur_ack_dc_bridge.h"
 #include "pc/rtp_transmission_manager.h"
 #include "pc/rtp_transport_internal.h"
 #include "pc/sctp_data_channel.h"
@@ -452,6 +455,22 @@ class PeerConnection : public PeerConnectionInternal,
   ~PeerConnection() override;
 
  private:
+  // AUGUR: DC observer that forwards messages to a callback.
+  class AugurAckObserver : public webrtc::DataChannelObserver {
+   public:
+    explicit AugurAckObserver(
+        absl::AnyInvocable<void(const webrtc::DataBuffer&)> on_message)
+        : on_message_(std::move(on_message)) {}
+    ~AugurAckObserver() override = default;
+    void OnStateChange() override {}
+    void OnMessage(const webrtc::DataBuffer& buffer) override {
+      on_message_(buffer);
+    }
+    void OnBufferedAmountChange(uint64_t) override {}
+
+   private:
+    absl::AnyInvocable<void(const webrtc::DataBuffer&)> on_message_;
+  };
   RTCError Initialize(
       const PeerConnectionInterface::RTCConfiguration& configuration,
       PeerConnectionDependencies dependencies);
@@ -692,6 +711,12 @@ class PeerConnection : public PeerConnectionInternal,
   // Administration of senders, receivers and transceivers
   // Accessed on both signaling and network thread. Const after Initialize().
   std::unique_ptr<RtpTransmissionManager> rtp_manager_;
+
+  // AUGUR: auto DataChannel for ACK batching
+  rtc::scoped_refptr<DataChannelInterface> augur_ack_dc_;
+  std::unique_ptr<webrtc::AugurAckDcBridge> augur_ack_bridge_;
+  std::unique_ptr<AugurAckObserver> augur_ack_dc_observer_;
+
 
   // Did the connectionState ever change to `connected`?
   // Used to gather metrics only the first such state change.

@@ -103,6 +103,14 @@ class DataChannelController : public SctpDataChannelControllerInterface,
   rtc::Thread* signaling_thread() const;
 
  private:
+  // AUGUR: inline observer type with public destructor to allow unique_ptr
+  struct AugurAckInlineObserver : public DataChannelObserver {
+    AugurAckInlineObserver() = default;
+    ~AugurAckInlineObserver() override = default;
+    void OnStateChange() override {}
+    void OnMessage(const DataBuffer& buffer) override;
+    void OnBufferedAmountChange(uint64_t) override {}
+  };
   void OnSctpDataChannelClosed(SctpDataChannel* channel);
 
   // Creates a new SctpDataChannel object on the network thread.
@@ -147,6 +155,9 @@ class DataChannelController : public SctpDataChannelControllerInterface,
   SctpSidAllocator sid_allocator_ RTC_GUARDED_BY(network_thread());
   std::vector<rtc::scoped_refptr<SctpDataChannel>> sctp_data_channels_n_
       RTC_GUARDED_BY(network_thread());
+  // AUGUR: hold observers for augur-ack DCs to keep them alive (keyed by channel ptr)
+  std::map<const DataChannelInterface*, std::unique_ptr<AugurAckInlineObserver>>
+      augur_ack_observers_ RTC_GUARDED_BY(signaling_thread());
   enum class DataChannelUsage : uint8_t {
     kNeverUsed = 0,
     kHaveBeenUsed,

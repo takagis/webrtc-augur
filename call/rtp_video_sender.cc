@@ -18,6 +18,110 @@
 #include "absl/algorithm/container.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "api/units/timestamp.h"
+#include "rtc_base/time_utils.h"
+#include "rtc_base/logging.h"
+namespace webrtc {
+
+void RtpVideoSender::AugurTest_ConsumeAck(uint32_t frame_id,
+                                          int64_t recv_ts_ms) {
+  RTC_DCHECK_RUN_ON(&transport_checker_);
+  int64_t send_ts_ms = -1;
+  {
+    MutexLock lock(&mutex_);
+    auto it = augur_unacked_frames_.find(frame_id);
+    if (it != augur_unacked_frames_.end()) {
+      send_ts_ms = it->second;
+      augur_unacked_frames_.erase(it);
+    }
+  }
+  if (send_ts_ms >= 0) {
+    const int64_t inflight_ms = recv_ts_ms - send_ts_ms;
+    RTC_LOG(LS_INFO) << "[AUGUR-ACK] fid=" << frame_id
+                     << " send_ts=" << send_ts_ms
+                     << " ack_ts=" << recv_ts_ms
+                     << " Tinflight_ms=" << inflight_ms;
+  }
+}
+
+void RtpVideoSender::AugurTest_SetU2ScanMs(int scan_ms) {
+  MutexLock lock(&mutex_);
+  augur_u2_scan_ms_ = scan_ms;
+}
+
+void RtpVideoSender::AugurTest_StartU2Scan() {
+  RTC_DCHECK_RUN_ON(&transport_checker_);
+  RTC_LOG(LS_INFO) << "[AUGUR-U2] Start timer";
+  {
+    MutexLock lock(&mutex_);
+    if (augur_u2_timer_.has_value()) return;
+  }
+  auto task = [this] {
+    AugurTest_ScanU2Once();
+    int period_ms;
+    {
+      MutexLock lock(&mutex_);
+      period_ms = augur_u2_scan_ms_;
+    }
+    return TimeDelta::Millis(period_ms);
+  };
+  // Start timer on current task queue (transport queue in real runs, test queue in tests)
+  RepeatingTaskHandle handle = RepeatingTaskHandle::Start(TaskQueueBase::Current(), task);
+  MutexLock lock(&mutex_);
+  augur_u2_timer_ = std::move(handle);
+}
+
+void RtpVideoSender::AugurTest_StopU2Scan() {
+  RTC_DCHECK_RUN_ON(&transport_checker_);
+  RTC_LOG(LS_INFO) << "[AUGUR-U2] Stop timer";
+  MutexLock lock(&mutex_);
+  if (augur_u2_timer_.has_value()) {
+    augur_u2_timer_->Stop();
+    augur_u2_timer_.reset();
+  }
+}
+
+void RtpVideoSender::AugurTest_ScanU2Once() {
+  RTC_DCHECK_RUN_ON(&transport_checker_);
+  int64_t now_ms = Clock::GetRealTimeClock()->TimeInMilliseconds();
+  int64_t min_send_ts = -1;
+  {
+    MutexLock lock(&mutex_);
+    // Prune stale inflight entries to avoid unbounded growth when ACKs are missing.
+    const int64_t kInflightTtlMs = 5000;  // 5s TTL
+    for (auto it = augur_unacked_frames_.begin(); it != augur_unacked_frames_.end(); ) {
+      if (now_ms - it->second > kInflightTtlMs) {
+        it = augur_unacked_frames_.erase(it);
+      } else {
+        if (min_send_ts == -1 || it->second < min_send_ts) min_send_ts = it->second;
+        ++it;
+      }
+    }
+  }
+  if (min_send_ts >= 0) {
+    int64_t t_head = now_ms - min_send_ts;
+    RTC_LOG(LS_INFO) << "[AUGUR-U2] T_head_ms=" << t_head;
+  } else {
+    RTC_DLOG(LS_VERBOSE) << "[AUGUR-U2] empty inflight";
+  }
+}
+
+absl::optional<int64_t> RtpVideoSender::AugurTest_GetU2HeadMs() {
+  RTC_DCHECK_RUN_ON(&transport_checker_);
+  int64_t now_ms = Clock::GetRealTimeClock()->TimeInMilliseconds();
+  int64_t min_send_ts = -1;
+  {
+    MutexLock lock(&mutex_);
+    for (const auto& kv : augur_unacked_frames_) {
+      if (min_send_ts == -1 || kv.second < min_send_ts) min_send_ts = kv.second;
+    }
+  }
+  if (min_send_ts < 0) return absl::nullopt;
+  return now_ms - min_send_ts;
+}
+
+}  // namespace webrtc
+
 #include "api/array_view.h"
 #include "api/task_queue/task_queue_factory.h"
 #include "api/transport/field_trial_based_config.h"
@@ -478,15 +582,19 @@ RtpVideoSender::~RtpVideoSender() {
 
 void RtpVideoSender::SetSending(bool enabled) {
   RTC_DCHECK_RUN_ON(&transport_checker_);
-  MutexLock lock(&mutex_);
-  if (enabled == active_) {
-    return;
+  bool need_change = false;
+  {
+    MutexLock lock(&mutex_);
+    need_change = (enabled != active_);
   }
+  if (!need_change) return;
+  // Call without holding mutex_ to avoid reentrancy into Augur timers.
   SetActiveModulesLocked(/*sending=*/enabled);
 }
 
 void RtpVideoSender::SetActiveModulesLocked(bool sending) {
   RTC_DCHECK_RUN_ON(&transport_checker_);
+  RTC_LOG(LS_INFO) << "[AUGUR-U2] SetActive sending=" << sending;
   if (active_ == sending) {
     return;
   }
@@ -506,6 +614,15 @@ void RtpVideoSender::SetActiveModulesLocked(bool sending) {
     feedback_provider->DeRegisterStreamFeedbackObserver(this);
   } else {
     feedback_provider->RegisterStreamFeedbackObserver(rtp_config_.ssrcs, this);
+  }
+
+  // AUGUR: auto U2 scan on send start/stop
+  if (sending) {
+    RTC_LOG(LS_INFO) << "[AUGUR-U2] StartU2Scan";
+    AugurTest_StartU2Scan();
+  } else {
+    RTC_LOG(LS_INFO) << "[AUGUR-U2] StopU2Scan";
+    AugurTest_StopU2Scan();
   }
 }
 
@@ -579,6 +696,16 @@ EncodedImageCallback::Result RtpVideoSender::OnEncodedImage(
   absl::optional<int64_t> frame_id;
   if (!independent_frame_ids_) {
     frame_id = shared_frame_id_;
+  }
+
+  // Augur Day2: 记录未确认表（以发送端本地时钟为准）
+  if (frame_id.has_value()) {
+    int64_t now_ms = rtc::TimeMillis();
+    // shared_frame_id_ 是单调递增的正数，窄化为 uint32_t 存入表。
+    uint32_t fid32 = static_cast<uint32_t>(*frame_id);
+    augur_unacked_frames_[fid32] = now_ms;
+    RTC_DLOG(LS_VERBOSE) << "[AUGUR-U2] track fid=" << fid32
+                         << " ts=" << now_ms;
   }
 
   bool send_result =

@@ -13,9 +13,9 @@
 
 #include <map>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
 #include "absl/types/optional.h"
 #include "api/array_view.h"
 #include "api/call/transport.h"
@@ -40,6 +40,7 @@
 #include "rtc_base/rate_limiter.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/thread_annotations.h"
+#include "rtc_base/task_utils/repeating_task.h"
 
 namespace webrtc {
 
@@ -212,6 +213,47 @@ class RtpVideoSender : public RtpVideoSenderInterface,
   // This map is set at construction time and never changed, but it's
   // non-trivial to make it properly const.
   std::map<uint32_t, RtpRtcpInterface*> ssrc_to_rtp_module_;
+
+  // Augur Day2: 未确认表 frame_id -> send_ts_ms（发送端本地时间戳）
+  std::unordered_map<uint32_t, int64_t> augur_unacked_frames_
+      RTC_GUARDED_BY(mutex_);
+
+  // Augur U2 扫描周期（ms），默认 20，可测试/配置覆盖
+  int augur_u2_scan_ms_ RTC_GUARDED_BY(mutex_) = 20;
+  absl::optional<RepeatingTaskHandle> augur_u2_timer_ RTC_GUARDED_BY(mutex_);
+
+ public:
+  // TEST ONLY: 查询未确认表大小
+  size_t AugurTest_UnackedSize() const RTC_LOCKS_EXCLUDED(mutex_) {
+    MutexLock lock(&mutex_);
+    return augur_unacked_frames_.size();
+  }
+
+  // TEST ONLY: 返回当前首个未确认 frame_id（若无则返回 absl::nullopt）
+  absl::optional<uint32_t> AugurTest_FirstUnackedFrameId() const
+      RTC_LOCKS_EXCLUDED(mutex_) {
+    MutexLock lock(&mutex_);
+    if (augur_unacked_frames_.empty()) return absl::nullopt;
+    return augur_unacked_frames_.begin()->first;
+  }
+
+  // TEST ONLY: 消费 ACK（按 Requirement2，只需根据 frame_id 删除并计算在途时间）
+  void AugurTest_ConsumeAck(uint32_t frame_id, int64_t recv_ts_ms)
+      RTC_LOCKS_EXCLUDED(mutex_);
+
+  // TEST ONLY: 设置 U2 扫描周期（ms）
+  void AugurTest_SetU2ScanMs(int scan_ms) RTC_LOCKS_EXCLUDED(mutex_);
+
+  // TEST ONLY: 启动/停止 U2 定时扫描
+  void AugurTest_StartU2Scan() RTC_LOCKS_EXCLUDED(mutex_);
+  void AugurTest_StopU2Scan() RTC_LOCKS_EXCLUDED(mutex_);
+
+  // TEST ONLY: 立即扫描一次并日志
+  void AugurTest_ScanU2Once() RTC_LOCKS_EXCLUDED(mutex_);
+
+  // TEST ONLY: 获取当前 U2 头部在途时间（ms），若空则 nullopt
+  absl::optional<int64_t> AugurTest_GetU2HeadMs()
+      RTC_LOCKS_EXCLUDED(mutex_);
 };
 
 }  // namespace webrtc

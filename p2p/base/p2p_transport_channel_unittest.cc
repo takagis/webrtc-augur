@@ -253,6 +253,10 @@ bool HasRemoteAddress(const cricket::CandidatePairInterface* pair,
 
 namespace cricket {
 
+// AUGUR multipath manual switch & lock test
+// Place at file end to ensure all fixtures/helpers are defined.
+// (moved below after fixture definition)
+
 // This test simulates 2 P2P endpoints that want to establish connectivity
 // with each other over various network topologies and conditions, which can be
 // specified in each individial test.
@@ -6471,6 +6475,84 @@ TEST_F(P2PTransportChannelTest, TestIceNoOldCandidatesAfterIceRestart) {
   }
 
   DestroyChannels();
+}
+
+// AUGUR multipath manual switch & lock test (placed after fixtures)
+TEST_F(P2PTransportChannelPingTest, AugurManualSwitchAndLock) {
+  webrtc::test::ScopedKeyValueConfig augur_trials(
+      field_trials_, "WebRTC-AUGUR-Multipath/Enabled/");
+
+  FakePortAllocator pa(rtc::Thread::Current(), packet_socket_factory(),
+                       &field_trials_);
+  P2PTransportChannel ch("augur", ICE_CANDIDATE_COMPONENT_DEFAULT, &pa,
+                         &field_trials_);
+  PrepareChannel(&ch);
+  ch.MaybeStartGathering();
+
+  ch.AddRemoteCandidate(
+      CreateUdpCandidate(IceCandidateType::kHost, "10.0.0.2", 10000, 1));
+  ch.AddRemoteCandidate(
+      CreateUdpCandidate(IceCandidateType::kHost, "172.16.0.2", 10001, 1));
+
+  Connection* c1 = WaitForConnectionTo(&ch, "10.0.0.2", 10000);
+  Connection* c2 = WaitForConnectionTo(&ch, "172.16.0.2", 10001);
+  ASSERT_TRUE(c1 != nullptr);
+  ASSERT_TRUE(c2 != nullptr);
+
+  c1->ReceivedPingResponse(LOW_RTT, "id");
+  c2->ReceivedPingResponse(LOW_RTT, "id");
+  ASSERT_TRUE_WAIT(c1->writable() && c2->writable(), kDefaultTimeout);
+
+  ch.AugurTest_SetAdapterConns(c1, c2);
+
+  ch.AugurForceSwitchWithWindow(rtc::ADAPTER_TYPE_CELLULAR, 0);
+  EXPECT_TRUE_WAIT(ch.selected_connection() == c2, kDefaultTimeout);
+
+  ch.SwitchSelectedConnection(c1, IceSwitchReason::DATA_RECEIVED);
+  WAIT(false, 50);
+  EXPECT_EQ(c2, ch.selected_connection());
+
+  ch.AugurClearLock();
+  // 等待 Wi-Fi 侧恢复为可写，避免在未 writable() 时触发切换失败
+  c1->ReceivedPingResponse(LOW_RTT, "id");
+  ASSERT_TRUE_WAIT(c1->writable(), kDefaultTimeout);
+
+  ch.AugurSwitchSelectedByAdapter(rtc::ADAPTER_TYPE_WIFI);
+  EXPECT_TRUE_WAIT(ch.selected_connection() == c1, kDefaultTimeout);
+}
+
+// AUGUR: 验证蜂窝 RTT 探测最小流程（不崩溃并产生日志）。
+TEST_F(P2PTransportChannelPingTest, AugurCellRttProbeWorks) {
+  webrtc::test::ScopedKeyValueConfig field_trials("WebRTC-AUGUR-Multipath/Enabled/");
+  // 使用夹具的 packet_socket_factory_，并就地构造一个 FakeNetworkManager
+  rtc::FakeNetworkManager network_manager;
+  network_manager.AddInterface(kPublicAddrs[0]);
+  std::unique_ptr<cricket::BasicPortAllocator> allocator(
+      CreateBasicPortAllocator(&network_manager,
+                               packet_socket_factory(),
+                               ServerAddresses(),
+                               rtc::SocketAddress(), rtc::SocketAddress()));
+  P2PTransportChannel ch("test", 1, allocator.get(), &field_trials);
+  PrepareChannel(&ch);
+  ch.MaybeStartGathering();
+
+  // 注入远端候选并等待两条连接建立
+  ch.AddRemoteCandidate(
+      CreateUdpCandidate(IceCandidateType::kHost, "10.0.0.2", 10000, 1));
+  ch.AddRemoteCandidate(
+      CreateUdpCandidate(IceCandidateType::kHost, "172.16.0.2", 10001, 1));
+
+  Connection* c1 = WaitForConnectionTo(&ch, "10.0.0.2", 10000);
+  Connection* c2 = WaitForConnectionTo(&ch, "172.16.0.2", 10001);
+  ASSERT_TRUE(c1 != nullptr);
+  ASSERT_TRUE(c2 != nullptr);
+
+  ch.AugurTest_SetAdapterConns(c1, c2);
+  c2->ReceivedPingResponse(LOW_RTT, "id");
+  ASSERT_TRUE_WAIT(c2->writable(), kMediumTimeout);
+
+  ch.AugurProbe_SetPeriodMs(50);
+  ch.AugurProbe_Tick();
 }
 
 }  // namespace cricket

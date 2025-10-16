@@ -72,6 +72,8 @@
 #include "rtc_base/system/rtc_export.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/thread_annotations.h"
+#include "rtc_base/task_utils/repeating_task.h"
+#include "rtc_base/logging.h"
 
 namespace webrtc {
 class RtcEventLog;
@@ -234,6 +236,32 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
   const std::vector<RemoteCandidate>& remote_candidates() const {
     RTC_DCHECK_RUN_ON(network_thread_);
     return remote_candidates_;
+  }
+
+  // AUGUR: Expose adapter-based controlled switch entry (network thread only).
+  // When enabled by field trial, this performs a proper switch using existing
+  // switching flow and triggers NetworkRouteChanged.
+  void AugurSwitchSelectedByAdapter(rtc::AdapterType adapter_type);
+  // AUGUR: Force switch and lock selection window. During lock, non-AUGUR
+  // switches are ignored unless targeting the same adapter.
+  void AugurForceSwitchWithWindow(rtc::AdapterType adapter_type,
+                                  int window_ms);
+  // AUGUR: Clear current lock; resume normal automatic selection.
+  void AugurClearLock();
+
+  // AUGUR: Cell RTT probing controls (test-only/minimal bring-up)
+  void AugurProbe_SetPeriodMs(int period_ms) {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    augur_probe_ms_ = period_ms;
+  }
+  void AugurProbe_Tick();  // one-shot tick: sample RTT and log
+
+  // TEST ONLY: manually assign best-adapter connections to facilitate unit
+  // tests that cannot influence adapter typing in the fake network stack.
+  void AugurTest_SetAdapterConns(Connection* wifi, Connection* cell) {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    wifi_conn_ = wifi;
+    cell_conn_ = cell;
   }
 
   std::string ToString() const {
@@ -404,6 +432,27 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
 
   void ParseFieldTrials(const webrtc::FieldTrialsView* field_trials);
 
+  // AUGUR helpers
+  bool AugurEnabled() const RTC_RUN_ON(network_thread_) { return augur_multipath_enabled_; }
+  static rtc::AdapterType GetAdapterTypeForConnection(const Connection* conn) {
+    return conn->network()->type();
+  }
+  static bool IsWiFi(rtc::AdapterType t) { return t == rtc::ADAPTER_TYPE_WIFI; }
+  static bool IsCell(rtc::AdapterType t) {
+    return t == rtc::ADAPTER_TYPE_CELLULAR;
+  }
+  void AugurMaybeUpdateBestAdapterConn(Connection* connection)
+      RTC_RUN_ON(network_thread_);
+  void AugurMaybeDropIfDestroyed(Connection* connection)
+      RTC_RUN_ON(network_thread_);
+  bool AugurIsBestAdapterConn(const Connection* conn) const
+      RTC_RUN_ON(network_thread_);
+  Connection* AugurPickBest(Connection* a, Connection* b) const
+      RTC_RUN_ON(network_thread_);
+  void AugurLogLinkStates(const char* tag) const RTC_RUN_ON(network_thread_);
+  bool AugurIsSwitchAllowed(Connection* target, IceSwitchReason reason) const
+      RTC_RUN_ON(network_thread_);
+
   std::string transport_name_ RTC_GUARDED_BY(network_thread_);
   int component_ RTC_GUARDED_BY(network_thread_);
   PortAllocator* allocator_ RTC_GUARDED_BY(network_thread_);
@@ -513,6 +562,27 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
 
   // A dictionary that tracks attributes from peer.
   StunDictionaryView stun_dict_view_;
+
+  // AUGUR state (multipath retain Wi-Fi + Cellular best connections)
+  bool augur_multipath_enabled_ RTC_GUARDED_BY(network_thread_) = false;
+  Connection* wifi_conn_ RTC_GUARDED_BY(network_thread_) = nullptr;
+  Connection* cell_conn_ RTC_GUARDED_BY(network_thread_) = nullptr;
+  // Lock window state
+  int64_t augur_lock_until_ms_ RTC_GUARDED_BY(network_thread_) = 0;
+  rtc::AdapterType augur_locked_adapter_ RTC_GUARDED_BY(network_thread_) =
+      rtc::ADAPTER_TYPE_UNKNOWN;
+
+  // AUGUR probe state
+  int augur_probe_ms_ RTC_GUARDED_BY(network_thread_) = 50;
+  double augur_cell_rtt_ema_ms_ RTC_GUARDED_BY(network_thread_) = -1.0;
+  absl::optional<webrtc::RepeatingTaskHandle> augur_probe_timer_
+      RTC_GUARDED_BY(network_thread_);
+  // Throttle RTT log printing; probe可频繁，日志默认5s一次
+  int augur_rtt_log_interval_ms_ RTC_GUARDED_BY(network_thread_) = 5000;
+  int64_t augur_last_rtt_log_ms_ RTC_GUARDED_BY(network_thread_) = -1;
+
+  void AugurProbe_MaybeUpdateTimer();  // start/stop based on cell_conn_
+  void AugurProbe_StopTimer() RTC_EXCLUSIVE_LOCKS_REQUIRED(network_thread_);
 };
 
 }  // namespace cricket

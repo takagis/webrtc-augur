@@ -9,6 +9,8 @@
  */
 
 #include "pc/peer_connection.h"
+#include "rtc_base/ref_counted_object.h"
+// Local observer type moved to header as PeerConnection::AugurAckObserver
 
 #include <limits.h>
 #include <stddef.h>
@@ -710,6 +712,8 @@ RTCError PeerConnection::Initialize(
         RTC_DCHECK_RUN_ON(signaling_thread());
         sdp_handler_->UpdateNegotiationNeeded();
       });
+
+  // AUGUR: do NOT auto-create DataChannel to avoid renegotiation.
 
   // Add default audio/video transceivers for Plan B SDP.
   if (!IsUnifiedPlan()) {
