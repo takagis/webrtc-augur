@@ -280,11 +280,28 @@ rtc_library("bitrate_allocator") {
   ]
 }
 
+# Converge: Extract multipath_manager as a separate target for cross-module use
+rtc_source_set("multipath_manager") {
+  visibility = [ "*" ]
+  sources = [
+    "multipath_manager.cc",
+    "multipath_manager.h",
+  ]
+  deps = [
+    "../rtc_base:checks",
+    "../rtc_base:logging",
+    "../rtc_base:timeutils",
+    "../rtc_base/synchronization:mutex",
+  ]
+}
+
 rtc_library("call") {
   sources = [
     "call.cc",
     "flexfec_receive_stream_impl.cc",
     "flexfec_receive_stream_impl.h",
+    "multipath_gcc_coordinator.cc",
+    "multipath_gcc_coordinator.h",
     "receive_time_calculator.cc",
     "receive_time_calculator.h",
   ]
@@ -292,6 +309,7 @@ rtc_library("call") {
   deps = [
     ":bitrate_allocator",
     ":call_interfaces",
+    ":multipath_manager",  # Converge: Add multipath_manager dependency
     ":payload_type",
     ":payload_type_picker",
     ":receive_stream_interface",

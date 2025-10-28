@@ -194,7 +194,8 @@ bool RtpExtension::IsSupportedForVideo(absl::string_view uri) {
          uri == webrtc::RtpExtension::kRepairedRidUri ||
          uri == webrtc::RtpExtension::kVideoLayersAllocationUri ||
          uri == webrtc::RtpExtension::kVideoFrameTrackingIdUri ||
-         uri == webrtc::RtpExtension::kCorruptionDetectionUri;
+         uri == webrtc::RtpExtension::kCorruptionDetectionUri ||
+         uri == webrtc::RtpExtension::kMultiPathUri;  // Converge: MultiPath extension
 }
 
 bool RtpExtension::IsEncryptionSupported(absl::string_view uri) {

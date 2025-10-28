@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -387,6 +388,55 @@ void RTPSenderVideo::AddRtpHeaderExtensions(const RTPVideoHeader& video_header,
   if (first_packet && video_header.absolute_capture_time.has_value()) {
     packet->SetExtension<AbsoluteCaptureTimeExtension>(
         *video_header.absolute_capture_time);
+  }
+
+  // Converge: Add MultiPath extension to every RTP packet
+  // 添加调试日志，检查扩展是否注册
+  if (packet->IsRegistered<MultiPathExtension>()) {
+    MultiPathExtensionData mp_data;
+    
+    // Converge: [TEST] Round-robin PathID assignment for testing
+    // 50% packets go to Path 0, 50% go to Path 1
+    static std::atomic<uint32_t> packet_counter{0};
+    uint32_t count = packet_counter.fetch_add(1);
+    mp_data.path_id = (count % 2 == 0) ? 0 : 1; // Alternate between path 0 and 1
+    
+    mp_data.mp_sequence_number = mp_sequence_number_++;
+    
+    // Get transport sequence number if available
+    uint16_t transport_seq = 0;
+    if (packet->GetExtension<TransportSequenceNumber>(&transport_seq)) {
+      mp_data.mp_transport_sequence_number = transport_seq;
+    } else {
+      // TransportSequenceNumberV2 需要额外的 feedback_request 参数
+      std::optional<FeedbackRequest> feedback_request;
+      if (packet->GetExtension<TransportSequenceNumberV2>(&transport_seq, &feedback_request)) {
+        mp_data.mp_transport_sequence_number = transport_seq;
+      } else {
+        // Fallback: use mp_sequence_number as transport sequence number
+        mp_data.mp_transport_sequence_number = mp_data.mp_sequence_number;
+      }
+    }
+    
+    packet->SetExtension<MultiPathExtension>(mp_data);
+    
+    // Converge: [TEST] Log PathID for routing verification
+    // Print first 50 packets to see the alternating pattern, then every 50th packet
+    static std::atomic<uint32_t> log_counter{0};
+    uint32_t log_count = log_counter.fetch_add(1);
+    if (log_count < 50 || log_count % 50 == 0) {
+      RTC_LOG(LS_INFO) << "[Converge-SEND-VIDEO] Packet#" << log_count
+                       << ", PathID=" << static_cast<int>(mp_data.path_id)
+                       << ", MpSeq=" << mp_data.mp_sequence_number
+                       << ", TransportSeq=" << mp_data.mp_transport_sequence_number;
+    }
+  } else {
+    // 调试：扩展未注册时打印警告
+    static int warning_count = 0;
+    if (warning_count < 10) {  // 只打印前10次，避免刷屏
+      RTC_LOG(LS_WARNING) << "[Converge-DEBUG] MultiPath extension NOT registered! "
+                          << "Count: " << ++warning_count;
+    }
   }
 
   if (video_header.generic) {

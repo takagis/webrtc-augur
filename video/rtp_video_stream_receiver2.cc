@@ -1208,6 +1208,32 @@ void RtpVideoStreamReceiver2::ManageFrame(
 void RtpVideoStreamReceiver2::ReceivePacket(const RtpPacketReceived& packet) {
   RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
 
+  // Converge: Parse MultiPath extension if present
+  MultiPathExtensionData mp_data;
+  if (packet.GetExtension<MultiPathExtension>(&mp_data)) {
+    // Converge: 日志级别改为 VERBOSE，避免刷屏
+    RTC_LOG(LS_VERBOSE) << "[Converge-RECV] Received packet with MultiPath extension: "
+                        << "SSRC=" << packet.Ssrc()
+                        << ", PathID=" << static_cast<int>(mp_data.path_id)
+                        << ", MpSeq=" << mp_data.mp_sequence_number
+                        << ", MpTransportSeq=" << mp_data.mp_transport_sequence_number
+                        << ", RTP_Seq=" << packet.SequenceNumber();
+    
+    // TODO(Converge): 这里需要：
+    // 1. 将数据包信息传递给路径管理器（模块二）
+    // 2. 更新路径统计信息
+    // 3. 用于 QoE 计算（Alpha 和 FCD）
+  } else {
+    // 调试：扩展未解析时打印警告（只打印前10个包）
+    static int debug_count = 0;
+    if (debug_count < 10) {
+      RTC_LOG(LS_WARNING) << "[Converge-DEBUG-RECV] MultiPath extension NOT found in packet! "
+                          << "SSRC=" << packet.Ssrc()
+                          << ", RTP_Seq=" << packet.SequenceNumber()
+                          << ", Count: " << ++debug_count;
+    }
+  }
+
   if (packet.payload_size() == 0) {
     // Padding or keep-alive packet.
     // TODO(nisse): Could drop empty packets earlier, but need to figure out how

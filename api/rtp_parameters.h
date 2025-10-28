@@ -396,6 +396,12 @@ struct RTC_EXPORT RtpExtension {
   static constexpr char kCorruptionDetectionUri[] =
       "http://www.webrtc.org/experiments/rtp-hdrext/corruption-detection";
 
+  // Converge: Header extension for multi-path video transmission
+  // This extension carries path identification and sequence numbers for
+  // multi-path RTP transmission.
+  static constexpr char kMultiPathUri[] =
+      "http://www.webrtc.org/experiments/rtp-hdrext/converge-multipath";
+
   // Inclusive min and max IDs for two-byte header extensions and one-byte
   // header extensions, per RFC8285 Section 4.2-4.3.
   static constexpr int kMinId = 1;

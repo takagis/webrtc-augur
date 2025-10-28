@@ -154,6 +154,9 @@ class RtpTransportControllerSend final
     return transport_cc_feedback_count_;
   }
 
+  // Converge: Set multipath GCC coordinator for multipath support
+  void SetMultipathGccCoordinator(class MultipathGccCoordinator* coordinator) override;
+
  private:
   void MaybeCreateControllers() RTC_RUN_ON(sequence_checker_);
   void HandleTransportPacketsFeedback(const TransportPacketsFeedback& feedback)
@@ -248,6 +251,10 @@ class RtpTransportControllerSend final
   // Count of feedback messages received.
   int feedback_count_ RTC_GUARDED_BY(sequence_checker_) = 0;
   int transport_cc_feedback_count_ RTC_GUARDED_BY(sequence_checker_) = 0;
+
+  // Converge: Multipath GCC coordinator (not owned)
+  class MultipathGccCoordinator* multipath_gcc_coordinator_
+      RTC_GUARDED_BY(sequence_checker_) = nullptr;
 
   // Protected by internal locks.
   RateLimiter retransmission_rate_limiter_;

@@ -32,6 +32,9 @@
 
 namespace webrtc {
 
+// Converge: Forward declaration for multipath support
+class DtlsTransportInternal;
+
 // This subclass of the RtpTransport is used for SRTP which is reponsible for
 // protecting/unprotecting the packets. It provides interfaces to set the crypto
 // parameters for the SrtpSession underneath.
@@ -101,6 +104,24 @@ class SrtpTransport : public RtpTransport {
   void CacheRtpAbsSendTimeHeaderExtension(int rtp_abs_sendtime_extn_id) {
     rtp_abs_sendtime_extn_id_ = rtp_abs_sendtime_extn_id;
   }
+
+  // Converge: Virtual methods for updating encrypted header extension IDs
+  // Default implementation does nothing. Subclasses like DtlsSrtpTransport
+  // and DtlsMultipathTransport can override these methods.
+  virtual void UpdateSendEncryptedHeaderExtensionIds(
+      const std::vector<int>& send_extension_ids) {}
+  virtual void UpdateRecvEncryptedHeaderExtensionIds(
+      const std::vector<int>& recv_extension_ids) {}
+
+  // Converge: Virtual method for setting active reset SRTP params
+  // Default implementation does nothing.
+  virtual void SetActiveResetSrtpParams(bool active_reset_srtp_params) {}
+
+  // Converge: Virtual method for setting DTLS transports
+  // Default implementation does nothing. DtlsSrtpTransport overrides this.
+  // DtlsMultipathTransport manages DTLS transports per-path via RegisterPathWithDtls().
+  virtual void SetDtlsTransports(DtlsTransportInternal* rtp_dtls_transport,
+                                 DtlsTransportInternal* rtcp_dtls_transport) {}
 
   // In addition to unregistering the sink, the SRTP transport
   // disassociates all SSRCs of the sink from libSRTP.

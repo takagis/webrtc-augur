@@ -34,6 +34,7 @@
 #include "p2p/base/p2p_constants.h"
 #include "p2p/base/p2p_transport_channel.h"
 #include "p2p/base/transport_description.h"
+#include "pc/dtls_multipath_transport.h"  // Converge: Multipath support
 #include "pc/dtls_srtp_transport.h"
 #include "pc/dtls_transport.h"
 #include "pc/rtp_transport.h"
@@ -89,6 +90,7 @@ JsepTransportDescription& JsepTransportDescription::operator=(
   return *this;
 }
 
+// Converge: Changed parameter type from DtlsSrtpTransport to SrtpTransport
 JsepTransport::JsepTransport(
     const std::string& mid,
     const scoped_refptr<RTCCertificate>& local_certificate,
@@ -96,7 +98,7 @@ JsepTransport::JsepTransport(
     scoped_refptr<IceTransportInterface> rtcp_ice_transport,
     std::unique_ptr<RtpTransport> unencrypted_rtp_transport,
     std::unique_ptr<SrtpTransport> sdes_transport,
-    std::unique_ptr<DtlsSrtpTransport> dtls_srtp_transport,
+    std::unique_ptr<SrtpTransport> dtls_srtp_transport,
     std::unique_ptr<DtlsTransportInternal> rtp_dtls_transport,
     std::unique_ptr<DtlsTransportInternal> rtcp_dtls_transport,
     std::unique_ptr<SctpTransportInternal> sctp_transport,
@@ -188,6 +190,8 @@ RTCError JsepTransport::SetLocalJsepTransportDescription(
   if (dtls_srtp_transport_) {
     RTC_DCHECK(!unencrypted_rtp_transport_);
     RTC_DCHECK(!sdes_transport_);
+    // Converge: Call method directly (works for both DtlsMultipathTransport and DtlsSrtpTransport)
+    // Note: DtlsMultipathTransport inherits this method through MultipathRtpTransport->SrtpTransport
     dtls_srtp_transport_->UpdateRecvEncryptedHeaderExtensionIds(
         jsep_description.encrypted_header_extension_ids);
   }
@@ -264,6 +268,7 @@ RTCError JsepTransport::SetRemoteJsepTransportDescription(
   if (dtls_srtp_transport_) {
     RTC_DCHECK(!unencrypted_rtp_transport_);
     RTC_DCHECK(!sdes_transport_);
+    // Converge: Call method directly (works for both DtlsMultipathTransport and DtlsSrtpTransport)
     dtls_srtp_transport_->UpdateSendEncryptedHeaderExtensionIds(
         jsep_description.encrypted_header_extension_ids);
     dtls_srtp_transport_->CacheRtpAbsSendTimeHeaderExtension(
@@ -384,6 +389,7 @@ void JsepTransport::SetActiveResetSrtpParams(bool active_reset_srtp_params) {
     RTC_LOG(LS_INFO)
         << "Setting active_reset_srtp_params of DtlsSrtpTransport to: "
         << active_reset_srtp_params;
+    // Converge: Call method directly (works for both DtlsMultipathTransport and DtlsSrtpTransport)
     dtls_srtp_transport_->SetActiveResetSrtpParams(active_reset_srtp_params);
   }
 }
@@ -483,8 +489,11 @@ void JsepTransport::ActivateRtcpMux() {
     RTC_DCHECK(dtls_srtp_transport_);
     RTC_DCHECK(!unencrypted_rtp_transport_);
     RTC_DCHECK(!sdes_transport_);
+    // Converge: Call SetDtlsTransports directly (works for both DtlsSrtpTransport and DtlsMultipathTransport)
+    // DtlsSrtpTransport overrides this to actually set the transports
+    // DtlsMultipathTransport has an empty implementation since it manages DTLS transports per-path
     dtls_srtp_transport_->SetDtlsTransports(rtp_dtls_transport(),
-                                            /*rtcp_dtls_transport=*/nullptr);
+                                             /*rtcp_dtls_transport=*/nullptr);
   }
   rtcp_dtls_transport_ = nullptr;  // Destroy this reference.
   // Notify the JsepTransportController to update the aggregate states.

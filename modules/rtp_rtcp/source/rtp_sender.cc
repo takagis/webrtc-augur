@@ -135,6 +135,7 @@ bool IsNonVolatile(RTPExtensionType type) {
     case kRtpExtensionColorSpace:
     case kRtpExtensionVideoFrameTrackingId:
     case kRtpExtensionCorruptionDetection:
+    case kRtpExtensionMultiPath:  // Converge: Multi-path extension is volatile
       return false;
     case kRtpExtensionNone:
     case kRtpExtensionNumberOfExtensions:
@@ -524,6 +525,19 @@ std::unique_ptr<RtpPacketToSend> RTPSender::AllocatePacket(
     max_num_csrcs_ = csrcs.size();
     UpdateHeaderSizes();
   }
+  
+  // Converge: 确保 MultiPath 扩展已注册（临时解决方案）
+  // TODO: 应该通过正确的配置流程注册，而不是这里强制注册
+  if (!rtp_header_extension_map_.IsRegistered(kRtpExtensionMultiPath)) {
+    static bool logged_once = false;
+    if (!logged_once) {
+      RTC_LOG(LS_WARNING) << "[Converge-FIX] MultiPath extension not registered, "
+                          << "registering now with ID 12";
+      logged_once = true;
+    }
+    rtp_header_extension_map_.RegisterByUri(12, RtpExtension::kMultiPathUri);
+  }
+  
   auto packet = std::make_unique<RtpPacketToSend>(&rtp_header_extension_map_,
                                                   max_packet_size_);
   packet->SetSsrc(ssrc_);
@@ -533,6 +547,7 @@ std::unique_ptr<RtpPacketToSend> RTPSender::AllocatePacket(
   packet->ReserveExtension<AbsoluteSendTime>();
   packet->ReserveExtension<TransmissionOffset>();
   packet->ReserveExtension<TransportSequenceNumber>();
+  packet->ReserveExtension<MultiPathExtension>();  // Converge: Reserve MultiPath extension
 
   // BUNDLE requires that the receiver "bind" the received SSRC to the values
   // in the MID and/or (R)RID header extensions if present. Therefore, the

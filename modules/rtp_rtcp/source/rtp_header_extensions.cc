@@ -28,6 +28,7 @@
 #include "api/video/hdr_metadata.h"
 #include "api/video/video_content_type.h"
 #include "api/video/video_rotation.h"
+#include "rtc_base/logging.h"
 #include "api/video/video_timing.h"
 #include "modules/rtp_rtcp/include/rtp_cvo.h"
 #include "modules/rtp_rtcp/source/byte_io.h"
@@ -835,6 +836,61 @@ bool VideoFrameTrackingIdExtension::Write(rtc::ArrayView<uint8_t> data,
                                           uint16_t video_frame_tracking_id) {
   RTC_DCHECK_EQ(data.size(), kValueSizeBytes);
   ByteWriter<uint16_t>::WriteBigEndian(data.data(), video_frame_tracking_id);
+  return true;
+}
+
+// Converge: Multi-path Extension
+//
+// This extension carries path identification and sequence numbers for
+// multi-path RTP transmission.
+//
+// Wire format (9 bytes total):
+//  0                   1                   2                   3
+//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |  ID   | L=8   |   PathID (8)  |   MpSequenceNumber (32 bits)  |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |                                                               |
+// |         MpTransportSequenceNumber (32 bits)                   |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+bool MultiPathExtension::Parse(rtc::ArrayView<const uint8_t> data,
+                               MultiPathExtensionData* extension) {
+  if (data.size() != kValueSizeBytes) {
+    RTC_LOG(LS_WARNING) << "[Converge] MultiPathExtension::Parse failed: "
+                        << "Invalid size " << data.size() 
+                        << " (expected " << kValueSizeBytes << ")";
+    return false;
+  }
+  
+  extension->path_id = data[0];
+  extension->mp_sequence_number = 
+      ByteReader<uint32_t>::ReadBigEndian(data.data() + 1);
+  extension->mp_transport_sequence_number = 
+      ByteReader<uint32_t>::ReadBigEndian(data.data() + 5);
+  
+  RTC_LOG(LS_VERBOSE) << "[Converge-RX] Parsed MultiPath extension: "
+                      << "PathID=" << static_cast<int>(extension->path_id)
+                      << ", MpSeq=" << extension->mp_sequence_number
+                      << ", MpTransportSeq=" << extension->mp_transport_sequence_number;
+  
+  return true;
+}
+
+bool MultiPathExtension::Write(rtc::ArrayView<uint8_t> data,
+                               const MultiPathExtensionData& extension) {
+  RTC_DCHECK_EQ(data.size(), kValueSizeBytes);
+  
+  data[0] = extension.path_id;
+  ByteWriter<uint32_t>::WriteBigEndian(data.data() + 1, 
+                                       extension.mp_sequence_number);
+  ByteWriter<uint32_t>::WriteBigEndian(data.data() + 5, 
+                                       extension.mp_transport_sequence_number);
+  
+  RTC_LOG(LS_VERBOSE) << "[Converge-TX] Writing MultiPath extension: "
+                      << "PathID=" << static_cast<int>(extension.path_id)
+                      << ", MpSeq=" << extension.mp_sequence_number
+                      << ", MpTransportSeq=" << extension.mp_transport_sequence_number;
+  
   return true;
 }
 

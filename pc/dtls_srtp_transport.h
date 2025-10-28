@@ -34,23 +34,27 @@ class DtlsSrtpTransport : public SrtpTransport {
 
   // Set P2P layer RTP/RTCP DtlsTransports. When using RTCP-muxing,
   // `rtcp_dtls_transport` is null.
+  // Converge: Now overrides SrtpTransport::SetDtlsTransports
   void SetDtlsTransports(DtlsTransportInternal* rtp_dtls_transport,
-                         DtlsTransportInternal* rtcp_dtls_transport);
+                         DtlsTransportInternal* rtcp_dtls_transport) override;
 
   void SetRtcpMuxEnabled(bool enable) override;
 
   // Set the header extension ids that should be encrypted.
+  // Converge: Now overrides SrtpTransport::UpdateSendEncryptedHeaderExtensionIds
   void UpdateSendEncryptedHeaderExtensionIds(
-      const std::vector<int>& send_extension_ids);
+      const std::vector<int>& send_extension_ids) override;
 
+  // Converge: Now overrides SrtpTransport::UpdateRecvEncryptedHeaderExtensionIds
   void UpdateRecvEncryptedHeaderExtensionIds(
-      const std::vector<int>& recv_extension_ids);
+      const std::vector<int>& recv_extension_ids) override;
 
   void SetOnDtlsStateChange(std::function<void(void)> callback);
 
   // If `active_reset_srtp_params_` is set to be true, the SRTP parameters will
   // be reset whenever the DtlsTransports are reset.
-  void SetActiveResetSrtpParams(bool active_reset_srtp_params) {
+  // Converge: Now overrides SrtpTransport::SetActiveResetSrtpParams
+  void SetActiveResetSrtpParams(bool active_reset_srtp_params) override {
     active_reset_srtp_params_ = active_reset_srtp_params;
   }
 

@@ -432,7 +432,8 @@ class JsepTransportController : public PayloadTypeSuggester,
       const std::string& transport_name,
       DtlsTransportInternal* rtp_dtls_transport,
       DtlsTransportInternal* rtcp_dtls_transport);
-  std::unique_ptr<DtlsSrtpTransport> CreateDtlsSrtpTransport(
+  // Converge: Changed return type to SrtpTransport to support DtlsMultipathTransport
+  std::unique_ptr<SrtpTransport> CreateDtlsSrtpTransport(
       const std::string& transport_name,
       DtlsTransportInternal* rtp_dtls_transport,
       DtlsTransportInternal* rtcp_dtls_transport);

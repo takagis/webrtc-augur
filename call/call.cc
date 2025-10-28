@@ -19,9 +19,13 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "call/multipath_gcc_coordinator.h"
+#include "call/multipath_manager.h"
 
 #include "absl/functional/bind_front.h"
 #include "absl/strings/string_view.h"
@@ -287,6 +291,12 @@ class Call final : public webrtc::Call,
   TaskQueueBase* network_thread() const override;
   TaskQueueBase* worker_thread() const override;
 
+  // Converge: Multipath management
+  void RegisterNetworkPath(uint8_t path_id,
+                           const std::string& network_interface) override;
+  void UnregisterNetworkPath(uint8_t path_id) override;
+  std::map<uint8_t, std::string> GetMultipathStats() const override;
+
   void DeliverRtcpPacket(rtc::CopyOnWriteBuffer packet) override;
 
   void DeliverRtpPacket(
@@ -508,6 +518,13 @@ class Call final : public webrtc::Call,
   RTC_NO_UNIQUE_ADDRESS SequenceChecker sent_packet_sequence_checker_;
   std::optional<rtc::SentPacket> last_sent_packet_
       RTC_GUARDED_BY(sent_packet_sequence_checker_);
+
+  // Converge: Multipath manager for managing multiple network paths
+  std::unique_ptr<MultipathManager> multipath_manager_
+      RTC_GUARDED_BY(worker_thread_);
+  std::unique_ptr<MultipathGccCoordinator> multipath_gcc_coordinator_
+      RTC_GUARDED_BY(worker_thread_);
+
   // Declared last since it will issue callbacks from a task queue. Declaring it
   // last ensures that it is destroyed first and any running tasks are finished.
   const std::unique_ptr<RtpTransportControllerSendInterface> transport_send_;
@@ -750,6 +767,39 @@ Call::Call(CallConfig config,
   // Do not remove this call; it is here to convince the compiler that the
   // WebRTC source timestamp string needs to be in the final binary.
   LoadWebRTCVersionInRegister();
+
+  // Converge: Initialize multipath manager and GCC coordinator
+  multipath_manager_ = std::make_unique<MultipathManager>();
+  multipath_gcc_coordinator_ = std::make_unique<MultipathGccCoordinator>(
+      config.env, multipath_manager_.get());
+
+  // Converge: Auto-register default path for testing (PathID=0)
+  // TODO: Remove this when Java layer binding is implemented
+  if (multipath_manager_) {
+    bool success = multipath_manager_->AddPath(0, "default");
+    if (success) {
+      if (multipath_gcc_coordinator_) {
+        multipath_gcc_coordinator_->AddPath(0);
+      }
+      RTC_LOG(LS_INFO) << "[Converge-TEST] Auto-registered default path: PathID=0";
+    }
+    
+    // Converge: [TEST] Auto-register second path for routing verification
+    // This simulates a second network path (e.g., WiFi + Cellular)
+    bool success2 = multipath_manager_->AddPath(1, "test-cellular");
+    if (success2) {
+      if (multipath_gcc_coordinator_) {
+        multipath_gcc_coordinator_->AddPath(1);
+      }
+      RTC_LOG(LS_INFO) << "[Converge-TEST] Auto-registered test path: PathID=1 (test-cellular)";
+    }
+  }
+
+  // Converge: Connect multipath GCC coordinator to transport controller
+  if (multipath_gcc_coordinator_ && transport_send_ptr_) {
+    transport_send_ptr_->SetMultipathGccCoordinator(multipath_gcc_coordinator_.get());
+    RTC_LOG(LS_INFO) << "[Converge-Call] Connected MultipathGccCoordinator to RtpTransportControllerSend";
+  }
 
   call_stats_->RegisterStatsObserver(&receive_side_cc_);
 
@@ -1502,6 +1552,76 @@ void Call::NotifyBweOfReceivedPacket(const RtpPacketReceived& packet,
   transport_send_->OnReceivedPacket(packet_msg);
 
   receive_side_cc_.OnReceivedPacket(packet, media_type);
+}
+
+void Call::RegisterNetworkPath(uint8_t path_id,
+                                const std::string& network_interface) {
+  RTC_DCHECK_RUN_ON(worker_thread_);
+  
+  if (multipath_manager_) {
+    bool success = multipath_manager_->AddPath(path_id, network_interface);
+    if (success) {
+      // 同时为该路径创建 GCC 实例
+      if (multipath_gcc_coordinator_) {
+        multipath_gcc_coordinator_->AddPath(path_id);
+      }
+      
+      RTC_LOG(LS_INFO) << "[Converge-Call] Registered network path: PathID=" 
+                       << static_cast<int>(path_id) 
+                       << ", Interface=" << network_interface;
+    } else {
+      RTC_LOG(LS_WARNING) << "[Converge-Call] Failed to register network path: PathID=" 
+                          << static_cast<int>(path_id);
+    }
+  }
+}
+
+void Call::UnregisterNetworkPath(uint8_t path_id) {
+  RTC_DCHECK_RUN_ON(worker_thread_);
+  
+  if (multipath_manager_) {
+    bool success = multipath_manager_->RemovePath(path_id);
+    if (success) {
+      // 同时移除该路径的 GCC 实例
+      if (multipath_gcc_coordinator_) {
+        multipath_gcc_coordinator_->RemovePath(path_id);
+      }
+      
+      RTC_LOG(LS_INFO) << "[Converge-Call] Unregistered network path: PathID=" 
+                       << static_cast<int>(path_id);
+    } else {
+      RTC_LOG(LS_WARNING) << "[Converge-Call] Failed to unregister network path: PathID=" 
+                          << static_cast<int>(path_id);
+    }
+  }
+}
+
+std::map<uint8_t, std::string> Call::GetMultipathStats() const {
+  RTC_DCHECK_RUN_ON(worker_thread_);
+  
+  std::map<uint8_t, std::string> stats_map;
+  
+  if (multipath_manager_) {
+    auto path_infos = multipath_manager_->GetAllPathInfo();
+    for (const auto& path_info : path_infos) {
+      std::ostringstream oss;
+      oss << "PathID=" << static_cast<int>(path_info.path_id)
+          << " Interface=" << path_info.network_interface
+          << " State=" << (path_info.state == PathState::PATH_ACTIVE ? "ACTIVE" :
+                          path_info.state == PathState::PATH_DISABLED ? "DISABLED" : "PROBING")
+          << " RTT=" << path_info.rtt_ms << "ms"
+          << " Rate=" << (path_info.rate_bps / 1000) << "kbps"
+          << " Loss=" << (path_info.loss_rate * 100) << "%"
+          << " Pmax=" << path_info.max_packets_pmax
+          << " Pi=" << path_info.target_packets_pi
+          << " Sent=" << path_info.sent_packets
+          << " Recv=" << path_info.received_packets;
+      
+      stats_map[path_info.path_id] = oss.str();
+    }
+  }
+  
+  return stats_map;
 }
 
 }  // namespace internal

@@ -11,6 +11,7 @@
 #define CALL_CALL_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -161,6 +162,20 @@ class Call {
 
   virtual TaskQueueBase* network_thread() const = 0;
   virtual TaskQueueBase* worker_thread() const = 0;
+
+  // Converge: Multipath management APIs
+  // Registers a network path for multipath transmission.
+  // path_id: Unique identifier for the path (0-255).
+  // network_interface: Name of the network interface (e.g., "wlan0", "rmnet0").
+  virtual void RegisterNetworkPath(uint8_t path_id,
+                                   const std::string& network_interface) = 0;
+
+  // Unregisters a network path.
+  virtual void UnregisterNetworkPath(uint8_t path_id) = 0;
+
+  // Gets multipath statistics for all active paths.
+  // Returns a map of path_id to path statistics.
+  virtual std::map<uint8_t, std::string> GetMultipathStats() const = 0;
 
   virtual ~Call() {}
 };

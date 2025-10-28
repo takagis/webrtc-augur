@@ -484,6 +484,14 @@ class FakeCall final : public Call, public PacketReceiver {
   TaskQueueBase* network_thread() const override;
   TaskQueueBase* worker_thread() const override;
 
+  // Converge: Multipath management (stub implementations for testing)
+  void RegisterNetworkPath(uint8_t /* path_id */,
+                           const std::string& /* network_interface */) override {}
+  void UnregisterNetworkPath(uint8_t /* path_id */) override {}
+  std::map<uint8_t, std::string> GetMultipathStats() const override {
+    return std::map<uint8_t, std::string>();
+  }
+
   void SignalChannelNetworkState(MediaType media, NetworkState state) override;
   void OnAudioTransportOverheadChanged(
       int transport_overhead_per_packet) override;

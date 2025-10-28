@@ -256,6 +256,11 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
 
   const rtc::scoped_refptr<RTPSenderVideoFrameTransformerDelegate>
       frame_transformer_delegate_;
+
+  // Converge: Multi-path transmission
+  // 使用 mutable 允许在 const 函数中修改（AddRtpHeaderExtensions 是 const）
+  // mutable uint8_t current_path_id_ RTC_GUARDED_BY(send_checker_) = 0;  // 当前路径ID（已改为轮询分配）
+  mutable uint32_t mp_sequence_number_ RTC_GUARDED_BY(send_checker_) = 0;  // 多路径全局序列号
 };
 
 }  // namespace webrtc

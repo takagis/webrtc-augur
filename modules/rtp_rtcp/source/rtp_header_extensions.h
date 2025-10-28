@@ -384,5 +384,43 @@ class VideoFrameTrackingIdExtension {
                     uint16_t video_frame_tracking_id);
 };
 
+// Converge: Multi-path extension for multi-path video transmission
+// This extension carries path identification and sequence numbers for
+// multi-path RTP transmission.
+//
+// Wire format (9 bytes total):
+//  0                   1                   2                   3
+//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |   PathID (8)  |         MpSequenceNumber (32 bits)            |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |                                                               |
+// |         MpTransportSequenceNumber (32 bits)                   |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+//
+struct MultiPathExtensionData {
+  uint8_t path_id;                      // 路径标识符 (0-255)
+  uint32_t mp_sequence_number;          // 多路径流级序列号（全局递增）
+  uint32_t mp_transport_sequence_number; // 多路径传输序列号
+};
+
+class MultiPathExtension {
+ public:
+  using value_type = MultiPathExtensionData;
+  static constexpr RTPExtensionType kId = kRtpExtensionMultiPath;
+  static constexpr uint8_t kValueSizeBytes = 9; // 1 + 4 + 4 bytes
+  static constexpr absl::string_view Uri() {
+    return RtpExtension::kMultiPathUri;
+  }
+
+  static bool Parse(rtc::ArrayView<const uint8_t> data,
+                    MultiPathExtensionData* extension);
+  static size_t ValueSize(const MultiPathExtensionData& /*extension*/) {
+    return kValueSizeBytes;
+  }
+  static bool Write(rtc::ArrayView<uint8_t> data,
+                    const MultiPathExtensionData& extension);
+};
+
 }  // namespace webrtc
 #endif  // MODULES_RTP_RTCP_SOURCE_RTP_HEADER_EXTENSIONS_H_

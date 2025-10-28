@@ -50,6 +50,7 @@
 #include "p2p/base/transport_info.h"
 #include "p2p/dtls/dtls_transport.h"
 #include "p2p/dtls/dtls_transport_internal.h"
+#include "pc/dtls_multipath_transport.h"  // Converge: Multipath support
 #include "pc/dtls_srtp_transport.h"
 #include "pc/dtls_transport.h"
 #include "pc/jsep_transport.h"
@@ -607,28 +608,58 @@ std::unique_ptr<SrtpTransport> JsepTransportController::CreateSdesTransport(
   return srtp_transport;
 }
 
-std::unique_ptr<DtlsSrtpTransport>
+// Converge: Changed return type to SrtpTransport to support DtlsMultipathTransport
+std::unique_ptr<SrtpTransport>
 JsepTransportController::CreateDtlsSrtpTransport(
     const std::string& transport_name,
     DtlsTransportInternal* rtp_dtls_transport,
     DtlsTransportInternal* rtcp_dtls_transport) {
   RTC_DCHECK_RUN_ON(network_thread_);
-  auto dtls_srtp_transport = std::make_unique<DtlsSrtpTransport>(
+  
+  // Converge: Create DtlsMultipathTransport instead of DtlsSrtpTransport
+  auto dtls_multipath_transport = std::make_unique<DtlsMultipathTransport>(
       rtcp_dtls_transport == nullptr, env_.field_trials());
+  
   if (config_.enable_external_auth) {
-    dtls_srtp_transport->EnableExternalAuth();
+    dtls_multipath_transport->EnableExternalAuth();
   }
 
-  dtls_srtp_transport->SetDtlsTransports(rtp_dtls_transport,
-                                         rtcp_dtls_transport);
-  dtls_srtp_transport->SetActiveResetSrtpParams(active_reset_srtp_params_);
+  // Converge: Register the default path (path_id = 0) with the RTP DTLS transport
+  // In the future, additional paths can be registered via JNI/Java layer
+  if (rtp_dtls_transport) {
+    dtls_multipath_transport->RegisterPathWithDtls(0, rtp_dtls_transport);
+    RTC_LOG(LS_INFO) << "[Converge-JsepTransport] Registered default path 0 "
+                     << "for transport " << transport_name;
+    
+    // Converge: [TEST] Register path 1 with the same DTLS transport for routing test
+    // This simulates a second path using the same underlying transport
+    // TODO: Replace with actual dual-network binding when implementing real multipath
+    dtls_multipath_transport->RegisterPathWithDtls(1, rtp_dtls_transport);
+    RTC_LOG(LS_INFO) << "[Converge-JsepTransport] [TEST] Registered path 1 "
+                     << "with same transport for routing verification";
+  }
+
+  // TODO(converge): Handle RTCP DTLS transport for non-muxed RTCP
+  // For now, we only support RTCP mux
+  if (rtcp_dtls_transport) {
+    RTC_LOG(LS_WARNING) << "[Converge-JsepTransport] RTCP non-mux not yet supported "
+                        << "in multipath mode, ignoring RTCP DTLS transport";
+  }
+
+  dtls_multipath_transport->SetActiveResetSrtpParams(active_reset_srtp_params_);
+  
   // Capturing this in the callback because JsepTransportController will always
-  // outlive the DtlsSrtpTransport.
-  dtls_srtp_transport->SetOnDtlsStateChange([this]() {
+  // outlive the DtlsMultipathTransport.
+  dtls_multipath_transport->SetOnDtlsStateChange([this]() {
     RTC_DCHECK_RUN_ON(this->network_thread_);
     this->UpdateAggregateStates_n();
   });
-  return dtls_srtp_transport;
+
+  RTC_LOG(LS_INFO) << "[Converge-JsepTransport] Created DtlsMultipathTransport "
+                   << "for " << transport_name;
+  
+  // Converge: Explicit upcast to SrtpTransport (unique_ptr doesn't support implicit upcast)
+  return std::unique_ptr<SrtpTransport>(std::move(dtls_multipath_transport));
 }
 
 std::vector<DtlsTransportInternal*>
@@ -1165,7 +1196,8 @@ RTCError JsepTransportController::MaybeCreateJsepTransport(
   std::unique_ptr<DtlsTransportInternal> rtcp_dtls_transport;
   std::unique_ptr<RtpTransport> unencrypted_rtp_transport;
   std::unique_ptr<SrtpTransport> sdes_transport;
-  std::unique_ptr<DtlsSrtpTransport> dtls_srtp_transport;
+  // Converge: Changed to SrtpTransport to support both DtlsSrtpTransport and DtlsMultipathTransport
+  std::unique_ptr<SrtpTransport> dtls_srtp_transport;
 
   rtc::scoped_refptr<IceTransportInterface> rtcp_ice;
   if (config_.rtcp_mux_policy !=

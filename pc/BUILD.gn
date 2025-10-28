@@ -279,6 +279,7 @@ rtc_source_set("jsep_transport_controller") {
     ":dtls_transport",
     ":jsep_transport",
     ":jsep_transport_collection",
+    ":multipath_rtp_transport",  # Converge: Add multipath transport dependency
     ":rtp_transport",
     ":rtp_transport_internal",
     ":sctp_transport",
@@ -714,6 +715,30 @@ rtc_source_set("srtp_transport") {
     "../rtc_base:logging",
     "../rtc_base:network_route",
     "../rtc_base/network:received_packet",
+  ]
+}
+
+rtc_source_set("multipath_rtp_transport") {
+  visibility = [ ":*" ]
+  sources = [
+    "dtls_multipath_transport.cc",
+    "dtls_multipath_transport.h",
+    "multipath_rtp_transport.cc",
+    "multipath_rtp_transport.h",
+  ]
+  deps = [
+    ":srtp_transport",
+    "../api:dtls_transport_interface",
+    "../api:field_trials_view",
+    "../call:multipath_manager",
+    "../modules/rtp_rtcp:rtp_rtcp_format",
+    "../p2p:dtls_transport_internal",
+    "../p2p:packet_transport_internal",
+    "../rtc_base:buffer",
+    "../rtc_base:checks",
+    "../rtc_base:copy_on_write_buffer",
+    "../rtc_base:logging",
+    "../rtc_base:ssl_adapter",
   ]
 }
 

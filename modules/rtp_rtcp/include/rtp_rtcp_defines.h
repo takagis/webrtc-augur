@@ -84,6 +84,7 @@ enum RTPExtensionType : int {
   kRtpExtensionColorSpace,
   kRtpExtensionVideoFrameTrackingId,
   kRtpExtensionCorruptionDetection,
+  kRtpExtensionMultiPath,  // Converge: Multi-path extension
   kRtpExtensionNumberOfExtensions  // Must be the last entity in the enum.
 };
 

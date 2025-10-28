@@ -79,13 +79,15 @@ class JsepTransport {
   // `mid` is just used for log statements in order to identify the Transport.
   // Note that `local_certificate` is allowed to be null since a remote
   // description may be set before a local certificate is generated.
+  // Converge: Changed dtls_srtp_transport parameter type from DtlsSrtpTransport
+  // to SrtpTransport to support both DtlsSrtpTransport and DtlsMultipathTransport
   JsepTransport(const std::string& mid,
                 const scoped_refptr<RTCCertificate>& local_certificate,
                 scoped_refptr<IceTransportInterface> ice_transport,
                 scoped_refptr<IceTransportInterface> rtcp_ice_transport,
                 std::unique_ptr<RtpTransport> unencrypted_rtp_transport,
                 std::unique_ptr<SrtpTransport> sdes_transport,
-                std::unique_ptr<DtlsSrtpTransport> dtls_srtp_transport,
+                std::unique_ptr<SrtpTransport> dtls_srtp_transport,
                 std::unique_ptr<DtlsTransportInternal> rtp_dtls_transport,
                 std::unique_ptr<DtlsTransportInternal> rtcp_dtls_transport,
                 std::unique_ptr<SctpTransportInternal> sctp_transport,
@@ -298,7 +300,8 @@ class JsepTransport {
   // different SRTP mode and only one of these is non-nullptr.
   const std::unique_ptr<RtpTransport> unencrypted_rtp_transport_;
   const std::unique_ptr<SrtpTransport> sdes_transport_;
-  const std::unique_ptr<DtlsSrtpTransport> dtls_srtp_transport_;
+  // Converge: Changed from DtlsSrtpTransport to SrtpTransport to support DtlsMultipathTransport
+  const std::unique_ptr<SrtpTransport> dtls_srtp_transport_;
 
   const scoped_refptr<DtlsTransport> rtp_dtls_transport_;
   // The RTCP transport is const for all usages, except that it is cleared

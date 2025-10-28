@@ -38,6 +38,7 @@
 #include "api/units/data_size.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "call/multipath_gcc_coordinator.h"
 #include "call/rtp_config.h"
 #include "call/rtp_transport_config.h"
 #include "call/rtp_transport_controller_send_interface.h"
@@ -689,6 +690,14 @@ void RtpTransportControllerSend::HandleTransportPacketsFeedback(
                      << " ECN capable. Stop sending ECT(1).";
     packet_router_.ConfigureForRfc8888Feedback(sending_packets_as_ect1_);
   }
+
+  // Converge: Forward feedback to multipath GCC coordinator
+  if (multipath_gcc_coordinator_) {
+    // For now, assume all packets are from path 0 (default path)
+    // TODO: Extract PathID from packet metadata when multipath is fully implemented
+    multipath_gcc_coordinator_->OnTransportPacketsFeedback(0, feedback);
+  }
+
   if (controller_)
     PostUpdates(controller_->OnTransportPacketsFeedback(feedback));
 
@@ -852,6 +861,14 @@ void RtpTransportControllerSend::OnReport(
   if (controller_)
     PostUpdates(controller_->OnTransportLossReport(msg));
   last_report_block_time_ = receive_time;
+}
+
+// Converge: Set multipath GCC coordinator
+void RtpTransportControllerSend::SetMultipathGccCoordinator(
+    MultipathGccCoordinator* coordinator) {
+  RTC_DCHECK_RUN_ON(&sequence_checker_);
+  multipath_gcc_coordinator_ = coordinator;
+  RTC_LOG(LS_INFO) << "[Converge-RtpTransport] MultipathGccCoordinator set";
 }
 
 }  // namespace webrtc

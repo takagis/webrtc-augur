@@ -889,7 +889,8 @@ WebRtcVideoEngine::GetRtpHeaderExtensions() const {
         webrtc::RtpExtension::kVideoContentTypeUri,
         webrtc::RtpExtension::kVideoTimingUri,
         webrtc::RtpExtension::kColorSpaceUri, webrtc::RtpExtension::kMidUri,
-        webrtc::RtpExtension::kRidUri, webrtc::RtpExtension::kRepairedRidUri}) {
+        webrtc::RtpExtension::kRidUri, webrtc::RtpExtension::kRepairedRidUri,
+        webrtc::RtpExtension::kMultiPathUri}) {  // Converge: Add MultiPath extension
     result.emplace_back(uri, id++, RtpTransceiverDirection::kSendRecv);
   }
   result.emplace_back(RtpExtension::kCorruptionDetectionUri, id++,
