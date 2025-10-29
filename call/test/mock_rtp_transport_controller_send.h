@@ -115,6 +115,10 @@ class MockRtpTransportControllerSend
               SetMultipathGccCoordinator,
               (class MultipathGccCoordinator*),
               (override));
+  MOCK_METHOD(class MultipathGccCoordinator*,
+              GetMultipathGccCoordinator,
+              (),
+              (const, override));
   MOCK_METHOD(NetworkControllerInterface*,
               GetNetworkController,
               (),

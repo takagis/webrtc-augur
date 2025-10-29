@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 
 #include "api/environment/environment.h"
 #include "api/transport/network_control.h"
@@ -44,6 +45,13 @@ class MultipathGccCoordinator {
   void UpdatePathConstraints(uint8_t path_id,
                               const TargetRateConstraints& constraints);
 
+  // Converge: 记录 transport_seq 到 PathID 的映射
+  void RecordTransportSeqForPath(uint16_t transport_seq, uint8_t path_id);
+  
+  // Converge: 查询 transport_seq 对应的 PathID
+  // 返回 std::nullopt 如果未找到
+  std::optional<uint8_t> GetPathIdForTransportSeq(uint16_t transport_seq) const;
+
  private:
   // GCC 实例信息
   struct GccInstance {
@@ -58,6 +66,12 @@ class MultipathGccCoordinator {
   
   // path_id -> GCC 实例
   std::map<uint8_t, GccInstance> gcc_instances_;
+  
+  // Converge: transport_seq -> PathID 映射表
+  // 使用环形缓冲区，最多保存最近 10000 个映射（覆盖约 60 秒的数据）
+  mutable std::map<uint16_t, uint8_t> transport_seq_to_path_;
+  mutable size_t mapping_counter_ = 0;
+  static constexpr size_t kMaxMappingSize = 10000;
   
   // 创建 GCC 实例的默认配置
   NetworkControllerConfig CreateDefaultConfig();

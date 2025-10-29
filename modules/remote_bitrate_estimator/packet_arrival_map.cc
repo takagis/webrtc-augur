@@ -19,6 +19,13 @@ namespace webrtc {
 
 void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
                                      Timestamp arrival_time) {
+  AddPacket(sequence_number, arrival_time, 0);  // Default path_id = 0
+}
+
+// Converge: AddPacket with path_id
+void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
+                                     Timestamp arrival_time,
+                                     uint8_t path_id) {
   RTC_DCHECK_GE(arrival_time, Timestamp::Zero());
   if (!has_seen_packet()) {
     // First packet.
@@ -26,6 +33,7 @@ void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
     begin_sequence_number_ = sequence_number;
     end_sequence_number_ = sequence_number + 1;
     arrival_times_[Index(sequence_number)] = arrival_time;
+    path_ids_[Index(sequence_number)] = path_id;  // Converge: Store path_id
     return;
   }
 
@@ -33,6 +41,7 @@ void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
       sequence_number < end_sequence_number()) {
     // The packet is within the buffer - no need to expand it.
     arrival_times_[Index(sequence_number)] = arrival_time;
+    path_ids_[Index(sequence_number)] = path_id;  // Converge: Store path_id
     return;
   }
 
@@ -48,6 +57,7 @@ void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
     AdjustToSize(new_size);
 
     arrival_times_[Index(sequence_number)] = arrival_time;
+    path_ids_[Index(sequence_number)] = path_id;  // Converge: Store path_id
     SetNotReceived(sequence_number + 1, begin_sequence_number_);
     begin_sequence_number_ = sequence_number;
     return;
@@ -62,6 +72,7 @@ void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
     begin_sequence_number_ = sequence_number;
     end_sequence_number_ = new_end_sequence_number;
     arrival_times_[Index(sequence_number)] = arrival_time;
+    path_ids_[Index(sequence_number)] = path_id;  // Converge: Store path_id
     return;
   }
 
@@ -78,6 +89,7 @@ void PacketArrivalTimeMap::AddPacket(int64_t sequence_number,
   SetNotReceived(end_sequence_number_, sequence_number);
   end_sequence_number_ = new_end_sequence_number;
   arrival_times_[Index(sequence_number)] = arrival_time;
+  path_ids_[Index(sequence_number)] = path_id;  // Converge: Store path_id
 }
 
 void PacketArrivalTimeMap::SetNotReceived(
@@ -152,12 +164,23 @@ void PacketArrivalTimeMap::Reallocate(int new_capacity) {
   void* raw = operator new[](new_capacity * sizeof(Timestamp));
   Timestamp* new_buffer = static_cast<Timestamp*>(raw);
 
+  // Converge: Also allocate path_ids_ buffer
+  std::unique_ptr<uint8_t[]> new_path_ids = std::make_unique<uint8_t[]>(new_capacity);
+
   for (int64_t sequence_number = begin_sequence_number_;
        sequence_number < end_sequence_number_; ++sequence_number) {
     new_buffer[sequence_number & new_capacity_minus_1] =
         arrival_times_[sequence_number & capacity_minus_1_];
+    // Converge: Copy path_ids if exists
+    if (path_ids_) {
+      new_path_ids[sequence_number & new_capacity_minus_1] =
+          path_ids_[sequence_number & capacity_minus_1_];
+    } else {
+      new_path_ids[sequence_number & new_capacity_minus_1] = 0;
+    }
   }
   arrival_times_.reset(new_buffer);
+  path_ids_ = std::move(new_path_ids);  // Converge: Update path_ids_
   capacity_minus_1_ = new_capacity_minus_1;
 }
 

@@ -31,17 +31,23 @@ class TransportFeedback : public Rtpfb {
   class ReceivedPacket {
    public:
     ReceivedPacket(uint16_t sequence_number, int16_t delta_ticks)
-        : sequence_number_(sequence_number), delta_ticks_(delta_ticks) {}
+        : sequence_number_(sequence_number), delta_ticks_(delta_ticks), path_id_(0) {}
+    // Converge: Constructor with path_id
+    ReceivedPacket(uint16_t sequence_number, int16_t delta_ticks, uint8_t path_id)
+        : sequence_number_(sequence_number), delta_ticks_(delta_ticks), path_id_(path_id) {}
     ReceivedPacket(const ReceivedPacket&) = default;
     ReceivedPacket& operator=(const ReceivedPacket&) = default;
 
     uint16_t sequence_number() const { return sequence_number_; }
     int16_t delta_ticks() const { return delta_ticks_; }
     TimeDelta delta() const { return delta_ticks_ * kDeltaTick; }
+    // Converge: Get path_id
+    uint8_t path_id() const { return path_id_; }
 
    private:
     uint16_t sequence_number_;
     int16_t delta_ticks_;
+    uint8_t path_id_;  // Converge: PathID for multipath routing
   };
   // TODO(sprang): IANA reg?
   static constexpr uint8_t kFeedbackMessageType = 15;
@@ -66,6 +72,8 @@ class TransportFeedback : public Rtpfb {
   void SetFeedbackSequenceNumber(uint8_t feedback_sequence);
   // NOTE: This method requires increasing sequence numbers (excepting wraps).
   bool AddReceivedPacket(uint16_t sequence_number, Timestamp timestamp);
+  // Converge: Add received packet with path_id
+  bool AddReceivedPacket(uint16_t sequence_number, Timestamp timestamp, uint8_t path_id);
   const std::vector<ReceivedPacket>& GetReceivedPackets() const;
 
   // Calls `handler` for all packets this feedback describes.

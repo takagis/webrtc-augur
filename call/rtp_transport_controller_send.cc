@@ -691,11 +691,48 @@ void RtpTransportControllerSend::HandleTransportPacketsFeedback(
     packet_router_.ConfigureForRfc8888Feedback(sending_packets_as_ect1_);
   }
 
-  // Converge: Forward feedback to multipath GCC coordinator
+  // Converge: Forward feedback to multipath GCC coordinator, routing by PathID
   if (multipath_gcc_coordinator_) {
-    // For now, assume all packets are from path 0 (default path)
-    // TODO: Extract PathID from packet metadata when multipath is fully implemented
-    multipath_gcc_coordinator_->OnTransportPacketsFeedback(0, feedback);
+    // Group feedback packets by PathID
+    std::map<uint8_t, std::vector<PacketResult>> path_packets;
+    
+    for (const auto& packet : feedback.packet_feedbacks) {
+      // Query PathID from transport_seq mapping
+      uint16_t transport_seq = static_cast<uint16_t>(
+          packet.sent_packet.sequence_number & 0xFFFF);
+      std::optional<uint8_t> path_id =
+          multipath_gcc_coordinator_->GetPathIdForTransportSeq(transport_seq);
+      
+      if (path_id.has_value()) {
+        path_packets[*path_id].push_back(packet);
+      } else {
+        // Fallback to path 0 if mapping not found
+        path_packets[0].push_back(packet);
+      }
+    }
+    
+    // Send grouped feedback to each path's GCC
+    static std::atomic<uint32_t> feedback_log_counter{0};
+    uint32_t log_count = feedback_log_counter.fetch_add(1);
+    
+    for (const auto& [path_id, packets] : path_packets) {
+      if (!packets.empty()) {
+        // Create per-path feedback
+        TransportPacketsFeedback path_feedback = feedback;
+        path_feedback.packet_feedbacks = packets;
+        
+        multipath_gcc_coordinator_->OnTransportPacketsFeedback(
+            path_id, path_feedback);
+        
+        // Log first few feedbacks for each path
+        if (log_count < 3 || log_count % 1000 == 0) {
+          RTC_LOG(LS_INFO) << "[Converge-Feedback] Routed " << packets.size()
+                           << " packet feedbacks to PathID="
+                           << static_cast<int>(path_id)
+                           << ", Feedback#" << log_count;
+        }
+      }
+    }
   }
 
   if (controller_)

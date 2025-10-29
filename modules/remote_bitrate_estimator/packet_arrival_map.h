@@ -34,6 +34,7 @@ class PacketArrivalTimeMap {
   struct PacketArrivalTime {
     Timestamp arrival_time;
     int64_t sequence_number;
+    uint8_t path_id;  // Converge: PathID for multipath routing
   };
   // Impossible to request feedback older than what can be represented by 15
   // bits.
@@ -76,7 +77,9 @@ class PacketArrivalTimeMap {
     while (true) {
       Timestamp t = arrival_times_[Index(sequence_number)];
       if (t >= Timestamp::Zero()) {
-        return {.arrival_time = t, .sequence_number = sequence_number};
+        // Converge: Return path_id as well
+        uint8_t path_id = path_ids_ ? path_ids_[Index(sequence_number)] : 0;
+        return {.arrival_time = t, .sequence_number = sequence_number, .path_id = path_id};
       }
       ++sequence_number;
     }
@@ -95,6 +98,8 @@ class PacketArrivalTimeMap {
   // Records the fact that a packet with `sequence_number` arrived at
   // `arrival_time_ms`.
   void AddPacket(int64_t sequence_number, Timestamp arrival_time);
+  // Converge: AddPacket with path_id
+  void AddPacket(int64_t sequence_number, Timestamp arrival_time, uint8_t path_id);
 
   // Removes packets from the beginning of the map as long as they are received
   // before `sequence_number` and with an age older than `arrival_time_limit`
@@ -125,6 +130,8 @@ class PacketArrivalTimeMap {
   // Circular buffer. Packet with sequence number `sequence_number`
   // is stored in the slot `sequence_number % capacity_`
   std::unique_ptr<Timestamp[]> arrival_times_ = nullptr;
+  // Converge: Store PathID for each packet
+  std::unique_ptr<uint8_t[]> path_ids_ = nullptr;
 
   // Allocated size of the `arrival_times_`
   // capacity_ is a power of 2 in range [kMinCapacity, kMaxNumberOfPackets]

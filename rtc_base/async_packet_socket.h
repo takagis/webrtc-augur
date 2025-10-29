@@ -73,6 +73,8 @@ struct RTC_EXPORT AsyncSocketPacketOptions {
   bool batchable = false;
   // True if this is the last packet of a batch.
   bool last_packet_in_batch = false;
+  // Converge: PathID for multipath routing (0-255, 0 = default path)
+  uint8_t path_id = 0;
 };
 
 // Provides the ability to receive packets asynchronously. Sends are not

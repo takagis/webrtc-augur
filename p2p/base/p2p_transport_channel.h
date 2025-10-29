@@ -200,6 +200,11 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
     RTC_DCHECK_RUN_ON(network_thread_);
     return remote_ice_mode_;
   }
+  
+  // Converge: Multipath support - register a connection for a specific PathID
+  void RegisterPathConnection(uint8_t path_id, Connection* connection);
+  // Converge: Get PathID for a connection (returns 0 if not found)
+  uint8_t GetPathIdForConnection(Connection* connection) const;
 
   void PruneAllPorts();
   int check_receiving_interval() const;
@@ -430,6 +435,10 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
 
   Connection* selected_connection_ RTC_GUARDED_BY(network_thread_) = nullptr;
   std::vector<Connection*> connections_ RTC_GUARDED_BY(network_thread_);
+  
+  // Converge: Multipath support - map PathID to Connection
+  std::map<uint8_t, Connection*> path_connections_ RTC_GUARDED_BY(network_thread_);
+  std::map<Connection*, uint8_t> connection_to_path_ RTC_GUARDED_BY(network_thread_);
 
   std::vector<RemoteCandidate> remote_candidates_
       RTC_GUARDED_BY(network_thread_);

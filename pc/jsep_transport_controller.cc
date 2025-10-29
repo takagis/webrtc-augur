@@ -648,6 +648,14 @@ JsepTransportController::CreateDtlsSrtpTransport(
 
   dtls_multipath_transport->SetActiveResetSrtpParams(active_reset_srtp_params_);
   
+  // Converge: Set MultipathGccCoordinator for transport_seq → PathID mapping
+  if (config_.multipath_gcc_coordinator) {
+    dtls_multipath_transport->SetMultipathGccCoordinator(
+        config_.multipath_gcc_coordinator);
+    RTC_LOG(LS_INFO) << "[Converge-JsepTransport] Set MultipathGccCoordinator "
+                     << "for transport " << transport_name;
+  }
+  
   // Capturing this in the callback because JsepTransportController will always
   // outlive the DtlsMultipathTransport.
   dtls_multipath_transport->SetOnDtlsStateChange([this]() {

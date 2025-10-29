@@ -28,14 +28,21 @@ MultipathRtpTransport::MultipathRtpTransport(
   
   // Converge: Register MultiPath extension to the header extension map
   // Extension ID 12 is used for MultiPath extension (as negotiated in SDP)
-  bool registered = header_extension_map_.RegisterByUri(
+  bool multipath_registered = header_extension_map_.RegisterByUri(
       12, RtpExtension::kMultiPathUri);
   
-  if (registered) {
+  // Converge: Register transport-cc extension for extracting transport_seq
+  // Extension ID 4 is used for transport-cc (as negotiated in SDP)
+  bool transport_cc_registered = header_extension_map_.RegisterByUri(
+      4, RtpExtension::kTransportSequenceNumberUri);
+  
+  if (multipath_registered && transport_cc_registered) {
     RTC_LOG(LS_INFO) << "[Converge-Transport] MultipathRtpTransport created, "
-                     << "MultiPath extension registered with ID 12";
+                     << "MultiPath extension (ID=12) and transport-cc (ID=4) registered";
   } else {
-    RTC_LOG(LS_ERROR) << "[Converge-Transport] Failed to register MultiPath extension!";
+    RTC_LOG(LS_WARNING) << "[Converge-Transport] Extension registration: "
+                        << "MultiPath=" << (multipath_registered ? "OK" : "FAILED")
+                        << ", transport-cc=" << (transport_cc_registered ? "OK" : "FAILED");
   }
 }
 
@@ -64,27 +71,67 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
     return false;
   }
   
-  // Converge: [TEST] Log routing decision
-  // Print first 50 packets to see the routing pattern, then every 50th packet
-  static std::atomic<uint32_t> routing_log_counter{0};
-  uint32_t route_count = routing_log_counter.fetch_add(1);
-  if (route_count < 50 || route_count % 50 == 0) {
-    // Check if this path_id is registered in our map
-    bool is_registered_path = (path_transports_.find(path_id) != path_transports_.end());
-    std::string transport_name;
-    if (is_registered_path) {
-      transport_name = "path-" + std::to_string(path_id);
-      if (transport == default_transport_) {
-        transport_name += " (shared-dtls)";  // Same DTLS transport as path 0
+  // Converge: Extract transport_seq BEFORE sending (before SRTP encryption)
+  // We'll record the mapping after successful send
+  std::optional<uint16_t> transport_seq_opt;
+  if (multipath_gcc_coordinator_) {
+    RtpPacket rtp_packet(&header_extension_map_);
+    if (rtp_packet.Parse(*packet)) {
+      // Debug: Check if transport-cc extension is even registered
+      static std::atomic<uint32_t> reg_check_count{0};
+      if (reg_check_count.fetch_add(1) < 3) {
+        bool registered_v1 = rtp_packet.IsRegistered<TransportSequenceNumber>();
+        bool registered_v2 = rtp_packet.IsRegistered<TransportSequenceNumberV2>();
+        RTC_LOG(LS_INFO) << "[Converge-Transport-DEBUG] transport-cc registered: "
+                         << "V1=" << (registered_v1 ? "YES" : "NO")
+                         << ", V2=" << (registered_v2 ? "YES" : "NO");
+      }
+      
+      uint16_t transport_seq = 0;
+      bool found = rtp_packet.GetExtension<TransportSequenceNumber>(&transport_seq);
+      if (!found) {
+        std::optional<FeedbackRequest> feedback_request;
+        found = rtp_packet.GetExtension<TransportSequenceNumberV2>(
+                &transport_seq, &feedback_request);
+      }
+      
+      if (found) {
+        transport_seq_opt = transport_seq;
+        // Debug: Log first few successful extractions
+        static std::atomic<uint32_t> extract_count{0};
+        if (extract_count.fetch_add(1) < 10) {
+          RTC_LOG(LS_INFO) << "[Converge-Transport-DEBUG] ✓ Extracted transport_seq="
+                           << transport_seq << " for PathID=" << static_cast<int>(path_id);
+        }
+      } else {
+        // Debug: Log first few failures with packet details
+        static std::atomic<uint32_t> fail_count{0};
+        if (fail_count.fetch_add(1) < 10) {
+          RTC_LOG(LS_WARNING) << "[Converge-Transport-DEBUG] ✗ NO transport_seq in packet "
+                              << "for PathID=" << static_cast<int>(path_id)
+                              << ", packet_size=" << packet->size()
+                              << ", RTP_PT=" << static_cast<int>(rtp_packet.PayloadType())
+                              << ", RTP_Seq=" << rtp_packet.SequenceNumber()
+                              << ", SSRC=" << rtp_packet.Ssrc();
+        }
       }
     } else {
-      transport_name = "fallback-to-path-0";
+      static std::atomic<uint32_t> parse_fail_count{0};
+      if (parse_fail_count.fetch_add(1) < 10) {
+        RTC_LOG(LS_WARNING) << "[Converge-Transport-DEBUG] ✗ Failed to parse RTP packet, "
+                            << "size=" << packet->size();
+      }
     }
-    
+  }
+  
+  // Converge: Log routing decision (low frequency)
+  static std::atomic<uint32_t> routing_log_counter{0};
+  uint32_t route_count = routing_log_counter.fetch_add(1);
+  if (route_count < 3 || route_count % 2000 == 0) {
+    std::string transport_name = "path-" + std::to_string(path_id);
     RTC_LOG(LS_INFO) << "[Converge-Transport] ROUTING Packet#" << route_count
                      << ": PathID=" << static_cast<int>(path_id)
-                     << " -> " << transport_name
-                     << ", Size=" << packet->size() << " bytes";
+                     << " -> " << transport_name;
   }
 
   // Before sending, we need to protect the packet with SRTP
@@ -94,7 +141,11 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
   PacketTransportInternal* original_transport = rtp_packet_transport();
   const_cast<MultipathRtpTransport*>(this)->SetRtpPacketTransport(transport);
 
-  bool result = SrtpTransport::SendRtpPacket(packet, options, flags);
+  // Converge: Set PathID in PacketOptions so P2P layer can use it
+  rtc::PacketOptions modified_options = options;
+  modified_options.path_id = path_id;
+
+  bool result = SrtpTransport::SendRtpPacket(packet, modified_options, flags);
 
   // Restore original transport
   const_cast<MultipathRtpTransport*>(this)->SetRtpPacketTransport(
@@ -108,6 +159,17 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
     if (multipath_manager_) {
       // TODO: Update sent packet count
       // multipath_manager_->OnPacketSent(path_id, packet->size());
+    }
+    
+    // Converge: Record transport_seq → PathID mapping AFTER successful send
+    if (transport_seq_opt.has_value() && multipath_gcc_coordinator_) {
+      multipath_gcc_coordinator_->RecordTransportSeqForPath(*transport_seq_opt, path_id);
+      // Debug: Log first few mapping recordings
+      static std::atomic<uint32_t> record_count{0};
+      if (record_count.fetch_add(1) < 10) {
+        RTC_LOG(LS_INFO) << "[Converge-Transport-DEBUG] ✓ Recorded mapping: transport_seq="
+                         << *transport_seq_opt << " -> PathID=" << static_cast<int>(path_id);
+      }
     }
   } else {
     RTC_LOG(LS_WARNING) << "[Converge-Transport] Failed to send via path "
@@ -174,10 +236,17 @@ void MultipathRtpTransport::SetMultipathManager(MultipathManager* manager) {
   RTC_LOG(LS_INFO) << "[Converge-Transport] MultipathManager set";
 }
 
+void MultipathRtpTransport::SetMultipathGccCoordinator(
+    MultipathGccCoordinator* coordinator) {
+  multipath_gcc_coordinator_ = coordinator;
+  RTC_LOG(LS_INFO) << "[Converge-Transport] MultipathGccCoordinator set";
+}
+
 uint8_t MultipathRtpTransport::ExtractPathId(
     const rtc::CopyOnWriteBuffer& packet) {
   // Parse the RTP packet to extract the MultiPath extension
-  RtpPacketReceived rtp_packet(&header_extension_map_);
+  // Note: Use RtpPacket (not RtpPacketReceived) for outgoing packets
+  RtpPacket rtp_packet(&header_extension_map_);
 
   if (!rtp_packet.Parse(packet)) {
     // Failed to parse, use default path
@@ -192,12 +261,6 @@ uint8_t MultipathRtpTransport::ExtractPathId(
   // Try to get the MultiPath extension
   MultiPathExtensionData mp_data;
   if (rtp_packet.GetExtension<MultiPathExtension>(&mp_data)) {
-    static std::atomic<uint32_t> extract_log_count{0};
-    if (extract_log_count.fetch_add(1) < 50) {
-      RTC_LOG(LS_INFO) << "[Converge-Transport] ✓ Extracted PathID="
-                       << static_cast<int>(mp_data.path_id)
-                       << ", MpSeq=" << mp_data.mp_sequence_number;
-    }
     return mp_data.path_id;
   }
 

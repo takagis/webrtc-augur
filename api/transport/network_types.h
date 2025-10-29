@@ -130,6 +130,8 @@ struct RTC_EXPORT ReceivedPacket {
   Timestamp send_time = Timestamp::MinusInfinity();
   Timestamp receive_time = Timestamp::PlusInfinity();
   DataSize size = DataSize::Zero();
+  // Converge: PathID for multipath routing
+  uint8_t path_id = 0;
 };
 
 // Transport level feedback

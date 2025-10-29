@@ -134,6 +134,9 @@ class JsepTransportController : public PayloadTypeSuggester,
     // Factory for SCTP transports.
     SctpTransportFactoryInterface* sctp_factory = nullptr;
     std::function<void(webrtc::SSLHandshakeError)> on_dtls_handshake_error_;
+
+    // Converge: Multipath GCC coordinator for feedback routing
+    class MultipathGccCoordinator* multipath_gcc_coordinator = nullptr;
   };
 
   // The ICE related events are fired on the `network_thread`.

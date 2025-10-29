@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <sstream>  // Converge: For stringstream
 #include <utility>
 #include <vector>
 
@@ -211,9 +212,16 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
   std::vector<PacketResult> packet_result_vector;
   packet_result_vector.reserve(feedback.GetPacketStatusCount());
 
+  // Converge: Group packets by path_id for multipath routing
+  std::map<uint8_t, std::vector<PacketResult>> path_packets;
+
   size_t failed_lookups = 0;
   size_t ignored = 0;
 
+  // Converge: Access ReceivedPackets directly to get path_id
+  const auto& received_packets = feedback.GetReceivedPackets();
+  size_t received_idx = 0;
+  
   feedback.ForAllPackets([&](uint16_t sequence_number,
                              TimeDelta delta_since_base) {
     int64_t seq_num = seq_num_unwrapper_.Unwrap(sequence_number);
@@ -231,6 +239,20 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
       PacketResult result;
       result.sent_packet = packet_feedback->sent;
       result.receive_time = packet_feedback->receive_time;
+      
+      // Converge: Extract path_id from ReceivedPacket
+      uint8_t path_id = 0;
+      if (delta_since_base.IsFinite() && received_idx < received_packets.size()) {
+        // Find the matching received packet by sequence number
+        for (const auto& rp : received_packets) {
+          if (rp.sequence_number() == sequence_number) {
+            path_id = rp.path_id();
+            break;
+          }
+        }
+      }
+      
+      path_packets[path_id].push_back(result);
       packet_result_vector.push_back(result);
     } else {
       ++ignored;
@@ -247,6 +269,19 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
     RTC_LOG(LS_INFO) << "Ignoring " << ignored
                      << " packets because they were sent on a different route.";
   }
+  
+  // Converge: Log path_id distribution
+  static std::atomic<uint32_t> feedback_count{0};
+  uint32_t fb_count = feedback_count.fetch_add(1);
+  if (fb_count < 5 || fb_count % 100 == 0) {
+    std::stringstream ss;
+    ss << "[Converge-Feedback-PathID] Feedback#" << fb_count << ": ";
+    for (const auto& [path_id, packets] : path_packets) {
+      ss << "Path" << static_cast<int>(path_id) << "=" << packets.size() << " ";
+    }
+    RTC_LOG(LS_INFO) << ss.str();
+  }
+  
   return ToTransportFeedback(std::move(packet_result_vector),
                              feedback_receive_time, /*suports_ecn=*/false);
 }

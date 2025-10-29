@@ -421,14 +421,13 @@ void RTPSenderVideo::AddRtpHeaderExtensions(const RTPVideoHeader& video_header,
     packet->SetExtension<MultiPathExtension>(mp_data);
     
     // Converge: [TEST] Log PathID for routing verification
-    // Print first 50 packets to see the alternating pattern, then every 50th packet
+    // 降低日志频率
     static std::atomic<uint32_t> log_counter{0};
     uint32_t log_count = log_counter.fetch_add(1);
-    if (log_count < 50 || log_count % 50 == 0) {
+    if (log_count < 3 || log_count % 5000 == 0) {
       RTC_LOG(LS_INFO) << "[Converge-SEND-VIDEO] Packet#" << log_count
                        << ", PathID=" << static_cast<int>(mp_data.path_id)
-                       << ", MpSeq=" << mp_data.mp_sequence_number
-                       << ", TransportSeq=" << mp_data.mp_transport_sequence_number;
+                       << ", MpSeq=" << mp_data.mp_sequence_number;
     }
   } else {
     // 调试：扩展未注册时打印警告

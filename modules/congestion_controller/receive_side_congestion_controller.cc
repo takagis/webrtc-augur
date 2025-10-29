@@ -113,9 +113,23 @@ void ReceiveSideCongestionController::
 void ReceiveSideCongestionController::OnReceivedPacket(
     const RtpPacketReceived& packet,
     MediaType media_type) {
+  // Converge: Debug log to confirm this function is called
+  static std::atomic<uint32_t> receive_cc_count{0};
+  uint32_t count = receive_cc_count.fetch_add(1);
+  if (count < 5) {
+    RTC_LOG(LS_INFO) << "[Converge-ReceiveCC] OnReceivedPacket called, count=" << count 
+                     << ", media_type=" << (media_type == MediaType::VIDEO ? "VIDEO" : "AUDIO");
+  }
+  
   bool has_transport_sequence_number =
       packet.HasExtension<TransportSequenceNumber>() ||
       packet.HasExtension<TransportSequenceNumberV2>();
+  
+  if (count < 5) {
+    RTC_LOG(LS_INFO) << "[Converge-ReceiveCC] has_transport_seq=" << has_transport_sequence_number
+                     << ", rfc8888=" << send_rfc8888_congestion_feedback_;
+  }
+  
   if (send_rfc8888_congestion_feedback_) {
     RTC_DCHECK_RUN_ON(&sequence_checker_);
     congestion_control_feedback_generator_.OnReceivedPacket(packet);
@@ -125,6 +139,9 @@ void ReceiveSideCongestionController::OnReceivedPacket(
     // feedback temporarily. Once validation is complete, we will fully
     // transition to using RFC 8888 feedback exclusively.
     if (has_transport_sequence_number) {
+      if (count < 5) {
+        RTC_LOG(LS_INFO) << "[Converge-ReceiveCC] Calling transport_sequence_number_feedback_generator (RFC8888 path)";
+      }
       transport_sequence_number_feedback_generator_.OnReceivedPacket(packet);
     }
     return;
@@ -136,6 +153,9 @@ void ReceiveSideCongestionController::OnReceivedPacket(
 
   if (has_transport_sequence_number) {
     // Send-side BWE.
+    if (count < 5) {
+      RTC_LOG(LS_INFO) << "[Converge-ReceiveCC] Calling transport_sequence_number_feedback_generator (normal path)";
+    }
     transport_sequence_number_feedback_generator_.OnReceivedPacket(packet);
   } else {
     // Receive-side BWE.

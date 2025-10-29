@@ -160,6 +160,7 @@ class RtpTransportControllerSendInterface {
 
   // Converge: Set multipath GCC coordinator for multipath support
   virtual void SetMultipathGccCoordinator(class MultipathGccCoordinator* coordinator) = 0;
+  virtual class MultipathGccCoordinator* GetMultipathGccCoordinator() const = 0;
   virtual NetworkControllerInterface* GetNetworkController() = 0;
 
   // Called once it's known that the remote end supports RFC 8888.

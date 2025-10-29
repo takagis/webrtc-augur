@@ -61,6 +61,10 @@ class RTC_EXPORT ReceivedIpPacket {
   EcnMarking ecn() const { return ecn_; }
 
   const DecryptionInfo& decryption_info() const { return decryption_info_; }
+  
+  // Converge: PathID for multipath routing
+  uint8_t path_id() const { return path_id_; }
+  void set_path_id(uint8_t path_id) { path_id_ = path_id; }
 
   static ReceivedIpPacket CreateFromLegacy(
       const char* data,
@@ -83,6 +87,8 @@ class RTC_EXPORT ReceivedIpPacket {
   const webrtc::SocketAddress& source_address_;
   EcnMarking ecn_;
   DecryptionInfo decryption_info_;
+  // Converge: PathID for multipath routing (0 = default path)
+  uint8_t path_id_ = 0;
 };
 
 }  // namespace webrtc

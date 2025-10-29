@@ -157,6 +157,11 @@ class RtpTransportControllerSend final
   // Converge: Set multipath GCC coordinator for multipath support
   void SetMultipathGccCoordinator(class MultipathGccCoordinator* coordinator) override;
 
+  // Converge: Get multipath GCC coordinator
+  class MultipathGccCoordinator* GetMultipathGccCoordinator() const override {
+    return multipath_gcc_coordinator_;
+  }
+
  private:
   void MaybeCreateControllers() RTC_RUN_ON(sequence_checker_);
   void HandleTransportPacketsFeedback(const TransportPacketsFeedback& feedback)

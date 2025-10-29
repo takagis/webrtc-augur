@@ -71,6 +71,13 @@ void TransportSequenceNumberFeedbackGenenerator::MaybeCullOldPackets(
 
 void TransportSequenceNumberFeedbackGenenerator::OnReceivedPacket(
     const RtpPacketReceived& packet) {
+  // Converge: Debug - confirm this function is called
+  static std::atomic<uint32_t> receive_count{0};
+  uint32_t count = receive_count.fetch_add(1);
+  if (count < 5) {
+    RTC_LOG(LS_INFO) << "[Converge-Receiver-ENTRY] OnReceivedPacket called, count=" << count;
+  }
+  
   if (packet.arrival_time().IsInfinite()) {
     RTC_LOG(LS_WARNING) << "Arrival time not set.";
     return;
@@ -84,6 +91,9 @@ void TransportSequenceNumberFeedbackGenenerator::OnReceivedPacket(
     // This function expected to be called only for packets that have
     // TransportSequenceNumber rtp header extension, however malformed RTP
     // packet may contain unparsable TransportSequenceNumber.
+    if (count < 5) {
+      RTC_LOG(LS_WARNING) << "[Converge-Receiver-DEBUG] No transport-cc extension found in packet";
+    }
     RTC_DCHECK(packet.HasExtension<TransportSequenceNumber>() ||
                packet.HasExtension<TransportSequenceNumberV2>())
         << " Expected transport sequence number.";
@@ -109,7 +119,28 @@ void TransportSequenceNumberFeedbackGenenerator::OnReceivedPacket(
     return;
   }
 
-  packet_arrival_times_.AddPacket(seq, packet.arrival_time());
+  // Converge: Extract PathID from the packet
+  uint8_t path_id = 0;
+  MultiPathExtensionData mp_data;
+  if (packet.GetExtension<MultiPathExtension>(&mp_data)) {
+    path_id = mp_data.path_id;
+    // Debug: Log first few PathID extractions on receiver
+    static std::atomic<uint32_t> extract_count{0};
+    if (extract_count.fetch_add(1) < 10) {
+      RTC_LOG(LS_INFO) << "[Converge-Receiver-PathID] ✓ Extracted PathID=" 
+                       << static_cast<int>(path_id) 
+                       << " from received packet, transport_seq=" << seqnum;
+    }
+  } else {
+    // Debug: Log if PathID not found
+    static std::atomic<uint32_t> no_pathid_count{0};
+    if (no_pathid_count.fetch_add(1) < 10) {
+      RTC_LOG(LS_WARNING) << "[Converge-Receiver-PathID] ✗ No PathID in received packet, "
+                          << "transport_seq=" << seqnum;
+    }
+  }
+  
+  packet_arrival_times_.AddPacket(seq, packet.arrival_time(), path_id);
 
   // Limit the range of sequence numbers to send feedback for.
   if (periodic_window_start_seq_ <
@@ -268,8 +299,10 @@ TransportSequenceNumberFeedbackGenenerator::MaybeBuildFeedbackPacket(
                                packet.arrival_time);
       feedback_packet->SetFeedbackSequenceNumber(feedback_packet_count_++);
 
+      // Converge: Use AddReceivedPacket with path_id
       if (!feedback_packet->AddReceivedPacket(static_cast<uint16_t>(seq),
-                                              packet.arrival_time)) {
+                                              packet.arrival_time,
+                                              packet.path_id)) {
         // Could not add a single received packet to the feedback.
         RTC_DCHECK_NOTREACHED()
             << "Failed to create an RTCP transport feedback with base sequence "
@@ -279,8 +312,10 @@ TransportSequenceNumberFeedbackGenenerator::MaybeBuildFeedbackPacket(
         return nullptr;
       }
     } else {
+      // Converge: Use AddReceivedPacket with path_id
       if (!feedback_packet->AddReceivedPacket(static_cast<uint16_t>(seq),
-                                              packet.arrival_time)) {
+                                              packet.arrival_time,
+                                              packet.path_id)) {
         // Could not add timestamp, feedback packet might be full. Return and
         // try again with a fresh packet.
         break;

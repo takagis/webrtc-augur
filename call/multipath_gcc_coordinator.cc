@@ -155,9 +155,14 @@ void MultipathGccCoordinator::ExtractRateFromUpdate(
           path_id, instance.current_rate.bps());
     }
     
-    RTC_LOG(LS_INFO) << "[Converge-GCC] Path " << static_cast<int>(path_id)
-                     << " rate updated to " << instance.current_rate.kbps()
-                     << " kbps";
+    // Converge: 降低日志频率
+    static std::atomic<uint32_t> rate_log_counter{0};
+    uint32_t rate_count = rate_log_counter.fetch_add(1);
+    if (rate_count < 3 || rate_count % 2000 == 0) {
+      RTC_LOG(LS_INFO) << "[Converge-GCC] Path " << static_cast<int>(path_id)
+                       << " rate updated to " << instance.current_rate.kbps()
+                       << " kbps";
+    }
   }
   
   // 从 pacer_config 中提取速率
@@ -177,6 +182,39 @@ void MultipathGccCoordinator::ExtractRateFromUpdate(
                        << " rate from pacer: " << pacing_rate.kbps() << " kbps";
     }
   }
+}
+
+void MultipathGccCoordinator::RecordTransportSeqForPath(uint16_t transport_seq,
+                                                         uint8_t path_id) {
+  // 清理旧映射，防止无限增长
+  if (transport_seq_to_path_.size() >= kMaxMappingSize) {
+    // 清理最老的一半映射
+    auto it = transport_seq_to_path_.begin();
+    std::advance(it, kMaxMappingSize / 2);
+    transport_seq_to_path_.erase(transport_seq_to_path_.begin(), it);
+    RTC_LOG(LS_VERBOSE) << "[Converge-GCC-Mapping] Cleaned old mappings, "
+                        << "now size=" << transport_seq_to_path_.size();
+  }
+  
+  transport_seq_to_path_[transport_seq] = path_id;
+  mapping_counter_++;
+  
+  // Log only first few mappings for debugging
+  if (mapping_counter_ <= 5) {
+    RTC_LOG(LS_INFO) << "[Converge-GCC-Mapping] Recorded transport_seq="
+                     << transport_seq << " -> PathID="
+                     << static_cast<int>(path_id)
+                     << ", total_mappings=" << transport_seq_to_path_.size();
+  }
+}
+
+std::optional<uint8_t> MultipathGccCoordinator::GetPathIdForTransportSeq(
+    uint16_t transport_seq) const {
+  auto it = transport_seq_to_path_.find(transport_seq);
+  if (it != transport_seq_to_path_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
 }
 
 }  // namespace webrtc

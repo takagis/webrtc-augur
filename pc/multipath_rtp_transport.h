@@ -16,6 +16,7 @@
 #include <memory>
 
 #include "api/field_trials_view.h"
+#include "call/multipath_gcc_coordinator.h"
 #include "call/multipath_manager.h"
 #include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
@@ -63,6 +64,9 @@ class MultipathRtpTransport : public SrtpTransport {
   // Set the multipath manager for statistics reporting
   void SetMultipathManager(MultipathManager* manager);
 
+  // Set the multipath GCC coordinator for transport_seq mapping
+  void SetMultipathGccCoordinator(MultipathGccCoordinator* coordinator);
+
   // Get the number of registered paths
   size_t GetPathCount() const { return path_transports_.size(); }
 
@@ -84,6 +88,9 @@ class MultipathRtpTransport : public SrtpTransport {
 
   // Multipath manager for statistics (not owned)
   MultipathManager* multipath_manager_ = nullptr;
+
+  // Multipath GCC coordinator for transport_seq mapping (not owned)
+  MultipathGccCoordinator* multipath_gcc_coordinator_ = nullptr;
 
   // RTP header extension map for parsing MultiPath extension
   RtpHeaderExtensionMap header_extension_map_;

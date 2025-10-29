@@ -721,6 +721,16 @@ JsepTransportController* PeerConnection::InitializeTransportController_n(
 #endif
   config.active_reset_srtp_params = configuration.active_reset_srtp_params;
 
+  // Converge: Set multipath GCC coordinator for feedback routing
+  if (call_ptr() && call_ptr()->GetTransportControllerSend()) {
+    config.multipath_gcc_coordinator =
+        call_ptr()->GetTransportControllerSend()->GetMultipathGccCoordinator();
+    if (config.multipath_gcc_coordinator) {
+      RTC_LOG(LS_INFO) << "[Converge-PC] Set multipath_gcc_coordinator to "
+                       << "JsepTransportController config";
+    }
+  }
+
   // DTLS has to be enabled to use SCTP.
   if (dtls_enabled_) {
     config.sctp_factory = context_->sctp_transport_factory();

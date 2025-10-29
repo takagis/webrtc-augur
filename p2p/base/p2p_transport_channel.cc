@@ -1568,9 +1568,28 @@ int P2PTransportChannel::SendPacket(const char* data,
     return -1;
   }
 
+  // Converge: Choose connection based on PathID if specified
+  Connection* target_connection = selected_connection_;
+  if (options.path_id != 0) {
+    auto it = path_connections_.find(options.path_id);
+    if (it != path_connections_.end() && ReadyToSend(it->second)) {
+      target_connection = it->second;
+      static std::atomic<uint32_t> multipath_send_count{0};
+      if (multipath_send_count.fetch_add(1) % 1000 == 0) {
+        RTC_LOG(LS_INFO) << "[Converge-P2P-Send] Using PathID=" 
+                         << static_cast<int>(options.path_id)
+                         << " for packet, connection=" << target_connection;
+      }
+    } else {
+      RTC_LOG(LS_WARNING) << "[Converge-P2P-Send] PathID=" 
+                          << static_cast<int>(options.path_id)
+                          << " not available, using default connection";
+    }
+  }
+
   // If we don't think the connection is working yet, return ENOTCONN
   // instead of sending a packet that will probably be dropped.
-  if (!ReadyToSend(selected_connection_)) {
+  if (!ReadyToSend(target_connection)) {
     error_ = ENOTCONN;
     return -1;
   }
@@ -1579,10 +1598,10 @@ int P2PTransportChannel::SendPacket(const char* data,
   last_sent_packet_id_ = options.packet_id;
   rtc::PacketOptions modified_options(options);
   modified_options.info_signaled_after_sent.packet_type = PacketType::kData;
-  int sent = selected_connection_->Send(data, len, modified_options);
+  int sent = target_connection->Send(data, len, modified_options);
   if (sent <= 0) {
     RTC_DCHECK(sent < 0);
-    error_ = selected_connection_->GetError();
+    error_ = target_connection->GetError();
     return sent;
   }
 
@@ -2194,6 +2213,17 @@ void P2PTransportChannel::OnReadPacket(Connection* connection,
     return;
   }
 
+  // Converge: Set PathID based on the connection
+  uint8_t path_id = GetPathIdForConnection(connection);
+  const_cast<rtc::ReceivedPacket&>(packet).set_path_id(path_id);
+  
+  static std::atomic<uint32_t> multipath_recv_count{0};
+  if (multipath_recv_count.fetch_add(1) % 1000 == 0) {
+    RTC_LOG(LS_INFO) << "[Converge-P2P-Recv] Received packet on PathID=" 
+                     << static_cast<int>(path_id)
+                     << " from connection " << connection;
+  }
+
   // Let the client know of an incoming packet
   packets_received_++;
   bytes_received_ += packet.payload().size();
@@ -2329,6 +2359,35 @@ void P2PTransportChannel::ResetDtlsStunPiggybackCallbacks() {
   for (auto& connection : connections_) {
     connection->DeregisterDtlsPiggyback();
   }
+}
+
+// Converge: Register a connection for a specific PathID
+void P2PTransportChannel::RegisterPathConnection(uint8_t path_id, 
+                                                 Connection* connection) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (connection == nullptr) {
+    RTC_LOG(LS_WARNING) << "[Converge-P2P] Cannot register null connection for PathID=" 
+                        << static_cast<int>(path_id);
+    return;
+  }
+  
+  path_connections_[path_id] = connection;
+  connection_to_path_[connection] = path_id;
+  
+  RTC_LOG(LS_INFO) << "[Converge-P2P] Registered PathID=" << static_cast<int>(path_id)
+                   << " to connection " << connection 
+                   << " (local=" << connection->local_candidate().ToString()
+                   << ", remote=" << connection->remote_candidate().ToString() << ")";
+}
+
+// Converge: Get PathID for a connection
+uint8_t P2PTransportChannel::GetPathIdForConnection(Connection* connection) const {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  auto it = connection_to_path_.find(connection);
+  if (it != connection_to_path_.end()) {
+    return it->second;
+  }
+  return 0;  // Default path if not found
 }
 
 }  // namespace webrtc

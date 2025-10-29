@@ -1549,6 +1549,21 @@ void Call::NotifyBweOfReceivedPacket(const RtpPacketReceived& packet,
   if (packet.GetExtension<AbsoluteSendTime>(&time_24)) {
     packet_msg.send_time = AbsoluteSendTime::ToTimestamp(time_24);
   }
+  
+  // Converge: Extract PathID from received RTP packet
+  MultiPathExtensionData mp_data;
+  if (packet.GetExtension<MultiPathExtension>(&mp_data)) {
+    packet_msg.path_id = mp_data.path_id;
+    static std::atomic<uint32_t> receive_count{0};
+    if (receive_count.fetch_add(1) < 10) {
+      RTC_LOG(LS_INFO) << "[Converge-Call-Receiver] Extracted PathID=" 
+                       << static_cast<int>(mp_data.path_id) 
+                       << " from received RTP packet";
+    }
+  } else {
+    packet_msg.path_id = 0;  // Default path
+  }
+  
   transport_send_->OnReceivedPacket(packet_msg);
 
   receive_side_cc_.OnReceivedPacket(packet, media_type);
