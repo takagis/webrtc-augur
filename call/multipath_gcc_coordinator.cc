@@ -1,5 +1,7 @@
 #include "call/multipath_gcc_coordinator.h"
 
+#include <sstream>
+
 #include "call/multipath_manager.h"
 #include "rtc_base/logging.h"
 
@@ -72,9 +74,25 @@ void MultipathGccCoordinator::OnTransportPacketsFeedback(
   
   instance.last_update_time = feedback.feedback_time;
   
-  RTC_LOG(LS_VERBOSE) << "[Converge-GCC] Path " << static_cast<int>(path_id)
-                      << " feedback processed, rate="
-                      << instance.current_rate.kbps() << " kbps";
+  // Converge: 定期输出每条路径的码率（每3秒）
+  static std::atomic<uint32_t> feedback_count{0};
+  static Timestamp last_bitrate_log = Timestamp::MinusInfinity();
+  
+  Timestamp now = env_.clock().CurrentTime();
+  if (now - last_bitrate_log >= TimeDelta::Seconds(3)) {
+    std::stringstream ss;
+    ss << "[Converge-Bitrate] ";
+    for (const auto& [pid, inst] : gcc_instances_) {
+      if (inst.is_active) {
+        ss << "Path" << static_cast<int>(pid) << "=" 
+           << inst.current_rate.kbps() << "kbps ";
+      }
+    }
+    DataRate total = GetTotalRate();
+    ss << "Total=" << total.kbps() << "kbps";
+    RTC_LOG(LS_INFO) << ss.str();
+    last_bitrate_log = now;
+  }
 }
 
 DataRate MultipathGccCoordinator::GetPathRate(uint8_t path_id) const {
@@ -215,6 +233,16 @@ std::optional<uint8_t> MultipathGccCoordinator::GetPathIdForTransportSeq(
     return it->second;
   }
   return std::nullopt;
+}
+
+int MultipathGccCoordinator::GetAvailablePathCount() const {
+  int count = 0;
+  for (const auto& [path_id, gcc_instance] : gcc_instances_) {
+    if (gcc_instance.is_active) {
+      count++;
+    }
+  }
+  return count;
 }
 
 }  // namespace webrtc

@@ -293,6 +293,60 @@ void P2PTransportChannel::AddConnection(Connection* connection) {
       this, &P2PTransportChannel::OnConnectionDestroyed);
   connection->SignalNominated.connect(this, &P2PTransportChannel::OnNominated);
 
+  // Converge: Auto-assign PathID based on network_type
+  // WiFi=path0, Cellular=path1
+  const cricket::Candidate& local = connection->local_candidate();
+  AdapterType network_type = local.network_type();
+  uint8_t path_id = 0;  // Default: WiFi (path 0)
+  
+  // Only assign PathID=1 for true cellular types (not VPN, not Unknown)
+  if (network_type == ADAPTER_TYPE_CELLULAR_2G ||
+      network_type == ADAPTER_TYPE_CELLULAR_3G ||
+      network_type == ADAPTER_TYPE_CELLULAR_4G ||
+      network_type == ADAPTER_TYPE_CELLULAR_5G ||
+      network_type == ADAPTER_TYPE_CELLULAR) {
+    // True cellular network
+    path_id = 1;
+  }
+  // All other types (WiFi, Ethernet, VPN, Unknown, etc.) use path 0
+  
+  // Debug: Log all PathID assignments
+  static std::atomic<uint32_t> add_conn_count{0};
+  static std::atomic<uint32_t> cellular_count{0};
+  uint32_t conn_num = add_conn_count.fetch_add(1);
+  
+  if (path_id == 1) {
+    uint32_t cellular_num = cellular_count.fetch_add(1);
+    RTC_LOG(LS_INFO) << "[Converge-P2P-Cellular] Detected cellular connection #" << cellular_num
+                     << " (network_type=" << network_type << ")"
+                     << ", local=" << local.address().ToString();
+  }
+  
+  if (conn_num < 20) {
+    RTC_LOG(LS_INFO) << "[Converge-P2P-AddConn] Connection #" << conn_num << ":"
+                     << " PathID=" << static_cast<int>(path_id)
+                     << ", type=" << network_type
+                     << ", local=" << local.address().ToString();
+  }
+  
+  // Converge: Register this connection to its PathID
+  // ⚠️ 关键原则：只有 writable 的连接才能被注册到 path_connections_
+  // Non-writable 连接会在变成 writable 时通过 OnConnectionStateChange 注册
+  
+  if (connection->writable()) {
+    // 连接是 writable 的，可以注册
+    RegisterPathConnection(path_id, connection);
+    static std::atomic<uint32_t> register_log{0};
+    if (register_log.fetch_add(1) % 10 == 0) {
+      RTC_LOG(LS_INFO) << "[Converge-P2P] Registered writable PathID=" 
+                       << static_cast<int>(path_id);
+    }
+  } else {
+    // 连接还不是 writable，不注册到 path_connections_
+    // 但仍然添加到 connection_to_path_ 用于跟踪和保护
+    connection_to_path_[connection] = path_id;
+  }
+
   had_connection_ = true;
 
   connection->set_ice_event_log(&ice_event_log_);
@@ -1570,26 +1624,54 @@ int P2PTransportChannel::SendPacket(const char* data,
 
   // Converge: Choose connection based on PathID if specified
   Connection* target_connection = selected_connection_;
+  bool using_multipath_connection = false;  // Track if we're using a multipath connection
+  
   if (options.path_id != 0) {
     auto it = path_connections_.find(options.path_id);
-    if (it != path_connections_.end() && ReadyToSend(it->second)) {
-      target_connection = it->second;
-      static std::atomic<uint32_t> multipath_send_count{0};
-      if (multipath_send_count.fetch_add(1) % 1000 == 0) {
-        RTC_LOG(LS_INFO) << "[Converge-P2P-Send] Using PathID=" 
-                         << static_cast<int>(options.path_id)
-                         << " for packet, connection=" << target_connection;
+    if (it != path_connections_.end()) {
+      // Connection exists for this PathID
+      Connection* path_conn = it->second;
+      // Converge: For multipath connections, trust them if connected
+      // ICE won't actively ping non-selected connections, so write_state may stay at INIT
+      // But if the connection is connected (received binding response), we trust it
+      if (path_conn->connected() && path_conn->active()) {
+        target_connection = path_conn;
+        using_multipath_connection = true;  // Mark that we're using a multipath connection
+        static std::atomic<uint32_t> multipath_send_count{0};
+        if (multipath_send_count.fetch_add(1) % 1000 == 0) {
+          RTC_LOG(LS_INFO) << "[Converge-P2P-Send] ✓ Using PathID=" 
+                           << static_cast<int>(options.path_id)
+                           << " connection (write_state=" << path_conn->write_state()
+                           << ", writable=" << path_conn->writable()
+                           << ", connected=" << path_conn->connected()
+                           << ", active=" << path_conn->active() << ")";
+        }
+      } else {
+        static std::atomic<uint32_t> fallback_count{0};
+        if (fallback_count.fetch_add(1) % 100 == 0) {
+          RTC_LOG(LS_WARNING) << "[Converge-P2P-Send] PathID=" 
+                              << static_cast<int>(options.path_id)
+                              << " not ready (write_state=" 
+                              << path_conn->write_state()
+                              << ", connected=" << path_conn->connected()
+                              << ", active=" << path_conn->active()
+                              << "), falling back to selected connection";
+        }
       }
     } else {
-      RTC_LOG(LS_WARNING) << "[Converge-P2P-Send] PathID=" 
-                          << static_cast<int>(options.path_id)
-                          << " not available, using default connection";
+      static std::atomic<uint32_t> missing_count{0};
+      if (missing_count.fetch_add(1) % 100 == 0) {
+        RTC_LOG(LS_INFO) << "[Converge-P2P-Send] No PathID=" 
+                         << static_cast<int>(options.path_id)
+                         << " connection registered, using selected connection (single-path mode)";
+      }
     }
   }
 
   // If we don't think the connection is working yet, return ENOTCONN
   // instead of sending a packet that will probably be dropped.
-  if (!ReadyToSend(target_connection)) {
+  // Converge: Skip this check for multipath connections that we've already validated
+  if (!using_multipath_connection && !ReadyToSend(target_connection)) {
     error_ = ENOTCONN;
     return -1;
   }
@@ -1753,9 +1835,36 @@ bool P2PTransportChannel::PruneConnections(
     RTC_LOG(LS_WARNING) << "Not allowed to prune connections";
     return false;
   }
+  
+  // Converge: Don't prune connections that are registered for multipath
+  int pruned_count = 0;
+  int protected_count = 0;
   for (const Connection* conn : connections) {
-    FromIceController(conn)->Prune();
+    // Check if this connection has a PathID assignment
+    // Protect ALL connections with PathID assignments, not just the ones in path_connections_
+    // Need to cast away const to look up in the map
+    auto path_it = connection_to_path_.find(const_cast<Connection*>(conn));
+    if (path_it != connection_to_path_.end()) {
+      // This connection is part of multipath, protect it
+      protected_count++;
+      static std::atomic<uint32_t> log_count{0};
+      if (log_count.fetch_add(1) < 20) {  // Log first 20 protections
+        RTC_LOG(LS_INFO) << "[Converge-P2P-Prune] Protecting PathID=" 
+                         << static_cast<int>(path_it->second)
+                         << " connection from pruning: " << conn;
+      }
+    } else {
+      // No PathID assignment, can be pruned
+      FromIceController(conn)->Prune();
+      pruned_count++;
+    }
   }
+  
+  if (protected_count > 0 || pruned_count > 0) {
+    RTC_LOG(LS_INFO) << "[Converge-P2P-Prune] Pruned=" << pruned_count 
+                     << ", Protected=" << protected_count;
+  }
+  
   return true;
 }
 
@@ -2076,6 +2185,25 @@ bool P2PTransportChannel::GetUseCandidateAttr(Connection* conn) const {
 void P2PTransportChannel::OnConnectionStateChange(Connection* connection) {
   RTC_DCHECK_RUN_ON(network_thread_);
 
+  // Converge: 当连接变成 writable 时，注册或更新 PathID 映射
+  auto path_it = connection_to_path_.find(connection);
+  if (path_it != connection_to_path_.end() && connection->writable()) {
+    uint8_t path_id = path_it->second;
+    auto conn_it = path_connections_.find(path_id);
+    
+    if (conn_it == path_connections_.end() || conn_it->second == nullptr) {
+      // 该 PathID 还没有 writable 连接，注册这个新的 writable 连接
+      RegisterPathConnection(path_id, connection);
+      RTC_LOG(LS_INFO) << "[Converge-P2P] PathID=" << static_cast<int>(path_id)
+                       << " got its FIRST writable connection";
+    } else {
+      Connection* current_mapped = conn_it->second;
+      if (current_mapped != connection) {
+        RegisterPathConnection(path_id, connection);
+      }
+    }
+  }
+
   // May stop the allocator session when at least one connection becomes
   // strongly connected after starting to get ports and the local candidate of
   // the connection is at the latest generation. It is not enough to check
@@ -2103,6 +2231,44 @@ void P2PTransportChannel::OnConnectionDestroyed(Connection* connection) {
 
   // Note: the previous selected_connection_ may be destroyed by now, so don't
   // use it.
+
+  // Converge: Clean up multipath mappings for this connection
+  auto path_it = connection_to_path_.find(connection);
+  if (path_it != connection_to_path_.end()) {
+    uint8_t path_id = path_it->second;
+    // Remove from connection_to_path_
+    connection_to_path_.erase(path_it);
+    
+    // Remove from path_connections_ if it points to this connection
+    auto conn_it = path_connections_.find(path_id);
+    if (conn_it != path_connections_.end() && conn_it->second == connection) {
+      path_connections_.erase(conn_it);
+      RTC_LOG(LS_INFO) << "[Converge-P2P] Removed destroyed connection from PathID=" 
+                       << static_cast<int>(path_id) << " mapping";
+      
+      // 尝试找到另一个相同 PathID 的 writable 连接来替换
+      // ⚠️ 只选择 writable 的连接，non-writable 的连接不能替换
+      Connection* best_replacement = nullptr;
+      for (const auto& pair : connection_to_path_) {
+        if (pair.second == path_id && pair.first->active() && pair.first->writable()) {
+          // 只考虑 writable 的连接
+          best_replacement = pair.first;
+          break;  // 找到第一个 writable 的就足够了
+        }
+      }
+      
+      if (best_replacement) {
+        RegisterPathConnection(path_id, best_replacement);
+        RTC_LOG(LS_INFO) << "[Converge-P2P-Destroyed] Replaced destroyed PathID=" 
+                         << static_cast<int>(path_id) 
+                         << " with another WRITABLE connection";
+      } else {
+        RTC_LOG(LS_WARNING) << "[Converge-P2P-Destroyed] PathID=" 
+                            << static_cast<int>(path_id)
+                            << " has no writable replacement, mapping cleared";
+      }
+    }
+  }
 
   // Remove this connection from the list.
   RemoveConnection(connection);

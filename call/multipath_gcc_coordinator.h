@@ -52,6 +52,9 @@ class MultipathGccCoordinator {
   // 返回 std::nullopt 如果未找到
   std::optional<uint8_t> GetPathIdForTransportSeq(uint16_t transport_seq) const;
 
+  // Converge: 获取当前可用路径数量（用于动态路径选择）
+  int GetAvailablePathCount() const;
+
  private:
   // GCC 实例信息
   struct GccInstance {

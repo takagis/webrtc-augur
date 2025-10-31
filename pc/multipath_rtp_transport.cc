@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <string>
 
 #include "api/rtp_parameters.h"
@@ -61,32 +62,71 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
 
   // Extract PathID from the packet
   uint8_t path_id = ExtractPathId(*packet);
+  uint8_t original_path_id = path_id;
+
+  // Converge: 动态适应 - 如果只有一条路径可用，强制使用 PathID=0
+  if (multipath_gcc_coordinator_ && path_id != 0) {
+    int available_paths = multipath_gcc_coordinator_->GetAvailablePathCount();
+    
+    if (available_paths < 2) {
+      static std::atomic<uint32_t> fallback_log{0};
+      if (fallback_log.fetch_add(1) % 500 == 0) {
+        RTC_LOG(LS_INFO) << "[Converge-Transport-Adaptive] Only " << available_paths
+                         << " path(s) available, forcing PathID=" 
+                         << static_cast<int>(path_id) << " -> 0";
+      }
+      path_id = 0;  // 降级为单路径模式
+      
+      // 同步修改 RTP packet header extension 中的 PathID
+      RtpPacket rtp_packet(&header_extension_map_);
+      if (rtp_packet.Parse(*packet)) {
+        MultiPathExtensionData mp_data;
+        if (rtp_packet.GetExtension<MultiPathExtension>(&mp_data)) {
+          mp_data.path_id = 0;
+          rtp_packet.SetExtension<MultiPathExtension>(mp_data);
+          
+          // 重新序列化 RTP packet 到原 buffer
+          size_t new_size = rtp_packet.size();
+          if (new_size <= packet->capacity()) {
+            memcpy(packet->MutableData(), rtp_packet.data(), new_size);
+            packet->SetSize(new_size);
+          }
+        }
+      }
+    }
+  }
 
   // Get the transport for this path
   PacketTransportInternal* transport = GetTransportForPath(path_id);
 
+  // Converge: 方案C - 如果本地没有这个 PathID 的 transport（单网接收端）
+  // 使用默认 transport 发送，但 **保持包头的 PathID 不变**
+  // 这样接收端（双网发送端）可以根据包头 PathID 正确路由 RTCP feedback
+  if (!transport && path_id != 0) {
+    static std::atomic<uint32_t> fallback_log{0};
+    if (fallback_log.fetch_add(1) % 100 == 0) {
+      RTC_LOG(LS_INFO) << "[Converge-Transport-Fallback] "
+                       << "Local is single-path, no transport for PathID=" << static_cast<int>(path_id)
+                       << ", using default transport (WiFi) while keeping PathID=" << static_cast<int>(path_id)
+                       << " in packet header for correct feedback routing";
+    }
+    
+    // 使用 PathID=0 的 transport（通常是 WiFi）
+    // ⚠️ 注意：不修改 path_id 变量，保持原值用于后续的 PacketOptions
+    transport = GetTransportForPath(0);
+  }
+  
   if (!transport) {
-    RTC_LOG(LS_WARNING) << "[Converge-Transport] No transport for path "
+    RTC_LOG(LS_WARNING) << "[Converge-Transport] No transport available for path "
                         << static_cast<int>(path_id) << ", packet dropped";
     return false;
   }
   
   // Converge: Extract transport_seq BEFORE sending (before SRTP encryption)
-  // We'll record the mapping after successful send
   std::optional<uint16_t> transport_seq_opt;
   if (multipath_gcc_coordinator_) {
     RtpPacket rtp_packet(&header_extension_map_);
     if (rtp_packet.Parse(*packet)) {
-      // Debug: Check if transport-cc extension is even registered
-      static std::atomic<uint32_t> reg_check_count{0};
-      if (reg_check_count.fetch_add(1) < 3) {
-        bool registered_v1 = rtp_packet.IsRegistered<TransportSequenceNumber>();
-        bool registered_v2 = rtp_packet.IsRegistered<TransportSequenceNumberV2>();
-        RTC_LOG(LS_INFO) << "[Converge-Transport-DEBUG] transport-cc registered: "
-                         << "V1=" << (registered_v1 ? "YES" : "NO")
-                         << ", V2=" << (registered_v2 ? "YES" : "NO");
-      }
-      
       uint16_t transport_seq = 0;
       bool found = rtp_packet.GetExtension<TransportSequenceNumber>(&transport_seq);
       if (!found) {
@@ -97,41 +137,8 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
       
       if (found) {
         transport_seq_opt = transport_seq;
-        // Debug: Log first few successful extractions
-        static std::atomic<uint32_t> extract_count{0};
-        if (extract_count.fetch_add(1) < 10) {
-          RTC_LOG(LS_INFO) << "[Converge-Transport-DEBUG] ✓ Extracted transport_seq="
-                           << transport_seq << " for PathID=" << static_cast<int>(path_id);
-        }
-      } else {
-        // Debug: Log first few failures with packet details
-        static std::atomic<uint32_t> fail_count{0};
-        if (fail_count.fetch_add(1) < 10) {
-          RTC_LOG(LS_WARNING) << "[Converge-Transport-DEBUG] ✗ NO transport_seq in packet "
-                              << "for PathID=" << static_cast<int>(path_id)
-                              << ", packet_size=" << packet->size()
-                              << ", RTP_PT=" << static_cast<int>(rtp_packet.PayloadType())
-                              << ", RTP_Seq=" << rtp_packet.SequenceNumber()
-                              << ", SSRC=" << rtp_packet.Ssrc();
-        }
-      }
-    } else {
-      static std::atomic<uint32_t> parse_fail_count{0};
-      if (parse_fail_count.fetch_add(1) < 10) {
-        RTC_LOG(LS_WARNING) << "[Converge-Transport-DEBUG] ✗ Failed to parse RTP packet, "
-                            << "size=" << packet->size();
       }
     }
-  }
-  
-  // Converge: Log routing decision (low frequency)
-  static std::atomic<uint32_t> routing_log_counter{0};
-  uint32_t route_count = routing_log_counter.fetch_add(1);
-  if (route_count < 3 || route_count % 2000 == 0) {
-    std::string transport_name = "path-" + std::to_string(path_id);
-    RTC_LOG(LS_INFO) << "[Converge-Transport] ROUTING Packet#" << route_count
-                     << ": PathID=" << static_cast<int>(path_id)
-                     << " -> " << transport_name;
   }
 
   // Before sending, we need to protect the packet with SRTP
@@ -164,12 +171,6 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
     // Converge: Record transport_seq → PathID mapping AFTER successful send
     if (transport_seq_opt.has_value() && multipath_gcc_coordinator_) {
       multipath_gcc_coordinator_->RecordTransportSeqForPath(*transport_seq_opt, path_id);
-      // Debug: Log first few mapping recordings
-      static std::atomic<uint32_t> record_count{0};
-      if (record_count.fetch_add(1) < 10) {
-        RTC_LOG(LS_INFO) << "[Converge-Transport-DEBUG] ✓ Recorded mapping: transport_seq="
-                         << *transport_seq_opt << " -> PathID=" << static_cast<int>(path_id);
-      }
     }
   } else {
     RTC_LOG(LS_WARNING) << "[Converge-Transport] Failed to send via path "
