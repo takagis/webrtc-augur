@@ -302,6 +302,8 @@ rtc_library("call") {
     "flexfec_receive_stream_impl.h",
     "multipath_gcc_coordinator.cc",
     "multipath_gcc_coordinator.h",
+    "multipath_scheduler.cc",
+    "multipath_scheduler.h",
     "receive_time_calculator.cc",
     "receive_time_calculator.h",
   ]

@@ -781,17 +781,19 @@ Call::Call(CallConfig config,
       if (multipath_gcc_coordinator_) {
         multipath_gcc_coordinator_->AddPath(0);
       }
-      RTC_LOG(LS_INFO) << "[Converge-TEST] Auto-registered default path: PathID=0";
+      RTC_LOG(LS_INFO) << "[Converge] Auto-registered default path: PathID=0";
     }
     
-    // Converge: [TEST] Auto-register second path for routing verification
-    // This simulates a second network path (e.g., WiFi + Cellular)
-    bool success2 = multipath_manager_->AddPath(1, "test-cellular");
+    // Converge: Pre-create Path1 for potential cellular network
+    // This is NOT a test path - it will be used if P2PTransportChannel detects cellular
+    // If no cellular connection exists, Path1's GCC will remain inactive (zero rate)
+    bool success2 = multipath_manager_->AddPath(1, "cellular");
     if (success2) {
       if (multipath_gcc_coordinator_) {
         multipath_gcc_coordinator_->AddPath(1);
       }
-      RTC_LOG(LS_INFO) << "[Converge-TEST] Auto-registered test path: PathID=1 (test-cellular)";
+      RTC_LOG(LS_INFO) << "[Converge] Pre-created Path1 for cellular network "
+                       << "(will activate when P2PTransportChannel detects cellular connection)";
     }
   }
 

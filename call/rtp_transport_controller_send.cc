@@ -735,6 +735,74 @@ void RtpTransportControllerSend::HandleTransportPacketsFeedback(
     }
   }
 
+  // Converge: 优先使用多路径 GCC 的总速率
+  if (multipath_gcc_coordinator_) {
+    DataRate total_rate = multipath_gcc_coordinator_->GetTotalRate();
+    
+    if (total_rate > DataRate::Zero()) {
+      // 确保 feedback_time 是有限值
+      Timestamp feedback_time = feedback.feedback_time.IsFinite() 
+          ? feedback.feedback_time 
+          : Timestamp::Millis(env_.clock().TimeInMilliseconds());
+      
+      // 构造 NetworkControlUpdate 消息
+      NetworkControlUpdate update;
+      update.target_rate = TargetTransferRate();
+      update.target_rate->target_rate = total_rate;
+      update.target_rate->stable_target_rate = total_rate;
+      update.target_rate->at_time = feedback_time;
+      
+      // 设置 NetworkEstimate（所有字段必须是有限值）
+      update.target_rate->network_estimate.at_time = feedback_time;
+      update.target_rate->network_estimate.bandwidth = total_rate;
+      
+      // 从 feedback 中提取 RTT（如果可用）
+      if (!feedback.packet_feedbacks.empty()) {
+        // 使用反馈中的第一个包的 RTT 作为估计值
+        const auto& first_packet = feedback.packet_feedbacks.front();
+        if (first_packet.sent_packet.send_time.IsFinite() && 
+            feedback.feedback_time.IsFinite()) {
+          TimeDelta rtt = feedback.feedback_time - first_packet.sent_packet.send_time;
+          if (rtt.IsFinite() && rtt > TimeDelta::Zero()) {
+            update.target_rate->network_estimate.round_trip_time = rtt;
+          } else {
+            update.target_rate->network_estimate.round_trip_time = TimeDelta::Millis(50);
+          }
+        } else {
+          update.target_rate->network_estimate.round_trip_time = TimeDelta::Millis(50);
+        }
+      } else {
+        // 默认 RTT（50ms）
+        update.target_rate->network_estimate.round_trip_time = TimeDelta::Millis(50);
+      }
+      
+      // 设置 bwe_period（必须是有限值，使用 100ms 作为默认值）
+      update.target_rate->network_estimate.bwe_period = TimeDelta::Millis(100);
+      
+      // 【关键修复】设置 Pacer 速率，使其与编码器速率一致
+      // 否则会导致：编码器生成 4000kbps，但 Pacer 只发送 2800kbps → 队列积压 → 延迟增加
+      PacerConfig pacer_config;
+      pacer_config.at_time = feedback_time;
+      pacer_config.time_window = TimeDelta::Seconds(1);
+      pacer_config.data_window = total_rate * pacer_config.time_window;
+      pacer_config.pad_window = DataRate::Zero() * pacer_config.time_window;  // 不发送padding
+      update.pacer_config = pacer_config;
+      
+      // 日志输出（每 500 次）
+      static std::atomic<uint32_t> multipath_rate_log{0};
+      if (multipath_rate_log.fetch_add(1) % 500 == 0) {
+        RTC_LOG(LS_INFO) << "[Converge-EncoderRate] Using multipath total rate: "
+                         << total_rate.kbps() << " kbps (Encoder + Pacer), RTT: "
+                         << update.target_rate->network_estimate.round_trip_time.ms() << " ms";
+      }
+      
+      PostUpdates(update);
+      UpdateCongestedState();
+      return;  // 使用多路径速率，不再使用单路径 GCC
+    }
+  }
+
+  // 回退到单路径 GCC
   if (controller_)
     PostUpdates(controller_->OnTransportPacketsFeedback(feedback));
 

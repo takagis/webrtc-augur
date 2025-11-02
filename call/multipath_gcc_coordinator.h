@@ -9,6 +9,7 @@
 #include "api/environment/environment.h"
 #include "api/transport/network_control.h"
 #include "api/units/data_rate.h"
+#include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "modules/congestion_controller/goog_cc/goog_cc_network_control.h"
 
@@ -55,12 +56,30 @@ class MultipathGccCoordinator {
   // Converge: 获取当前可用路径数量（用于动态路径选择）
   int GetAvailablePathCount() const;
 
+  // Converge: 根据 Algorithm 1 计算快路径（completion time 最小的路径）
+  // cpt_i = (N * k / rate_i) + (rtt_i / 2)
+  // N: 待发送的包数量（如果为 0 则使用默认估算值 20）
+  // k: RTP 包大小（字节，如果为 0 则使用默认值 1200）
+  uint8_t GetFastPath(int N = 0, int k = 0) const;
+  
+  // Converge: 获取慢路径（completion time 最大的路径）
+  uint8_t GetSlowPath(int N = 0, int k = 0) const;
+  
+  // Converge: 获取指定路径的 RTT
+  TimeDelta GetPathRtt(uint8_t path_id) const;
+
+  // Converge: 计算每条路径的包分配数量 P_i
+  // P_i = (S_i / Σ S_j) × N
+  // 返回 map<path_id, packet_count>
+  std::map<uint8_t, int> GetPathPacketAllocation(int total_packets) const;
+
  private:
   // GCC 实例信息
   struct GccInstance {
     std::unique_ptr<GoogCcNetworkController> controller;
     DataRate current_rate = DataRate::Zero();
     Timestamp last_update_time = Timestamp::MinusInfinity();
+    TimeDelta rtt = TimeDelta::Zero();  // 路径的 RTT
     bool is_active = true;
   };
 

@@ -35,6 +35,7 @@
 #include "api/units/frequency.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "call/multipath_gcc_coordinator.h"
 #include "api/video/encoded_image.h"
 #include "api/video/video_codec_type.h"
 #include "api/video/video_content_type.h"
@@ -162,9 +163,27 @@ bool PacketWillLikelyBeRequestedForRestransmissionIfLost(
 
 }  // namespace
 
+// Converge: 文件级别的 thread_local 变量，用于存储当前帧的调度信息
+// 供 SendVideo() 和 AddRtpHeaderExtensions() 共享
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wexit-time-destructors"
+#pragma clang diagnostic ignored "-Wglobal-constructors"
+namespace {
+thread_local std::map<uint8_t, int> g_current_frame_capacity;
+thread_local std::map<uint8_t, std::atomic<uint32_t>> g_current_frame_allocated;
+thread_local size_t g_last_frame_packets = 0;
+
+// Converge: 缓存快路径/慢路径（每帧计算一次，避免每个包都重新计算）
+// 性能优化：从 1800 次/秒 降低到 30 次/秒（60倍提升）
+thread_local uint8_t g_cached_fast_path = 0;
+thread_local uint8_t g_cached_slow_path = 0;
+}  // namespace
+#pragma clang diagnostic pop
+
 RTPSenderVideo::RTPSenderVideo(const Config& config)
     : rtp_sender_(config.rtp_sender),
       clock_(config.clock),
+      multipath_gcc_coordinator_(config.multipath_gcc_coordinator),
       retransmission_settings_(
           config.enable_retransmit_all_layers
               ? kRetransmitAllLayers
@@ -391,15 +410,119 @@ void RTPSenderVideo::AddRtpHeaderExtensions(const RTPVideoHeader& video_header,
   }
 
   // Converge: Add MultiPath extension to every RTP packet
-  // 添加调试日志，检查扩展是否注册
   if (packet->IsRegistered<MultiPathExtension>()) {
     MultiPathExtensionData mp_data;
     
-    // Converge: [TEST] Round-robin PathID assignment for testing
-    // 50% packets go to Path 0, 50% go to Path 1
-    static std::atomic<uint32_t> packet_counter{0};
-    uint32_t count = packet_counter.fetch_add(1);
-    mp_data.path_id = (count % 2 == 0) ? 0 : 1; // Alternate between path 0 and 1
+    // Converge: 5 级优先级视频感知调度
+    // Priority 1: 重传包（NACK 响应）- 当前无法在此处检测
+    // Priority 2: I 帧（关键帧）
+    // Priority 3: SPS 参数集
+    // Priority 4: PPS 参数集（帧首包简化处理）
+    // Priority 5: FEC 包
+    // Priority 6: 普通媒体包
+    
+    bool is_keyframe = (video_header.frame_type == VideoFrameType::kVideoFrameKey);
+    
+    // 确定优先级（注意：重传包和FEC包的检测需要在SendVideo中实现）
+    int priority = 6;  // 默认普通媒体包
+    if (is_keyframe) {
+      priority = 2;  // I 帧
+    } else if (first_packet) {
+      priority = 3;  // 帧首包（可能含 SPS/PPS）
+    }
+    
+    // Converge: 使用真实的多路径调度
+    uint8_t selected_path = 0;
+    
+    if (multipath_gcc_coordinator_ && !g_current_frame_capacity.empty()) {
+      // 【性能优化】使用缓存的快路径/慢路径（在 SendVideo() 中每帧计算一次）
+      // 不再每个包都调用 GetFastPath()/GetSlowPath()
+      uint8_t fast_path = g_cached_fast_path;
+      uint8_t slow_path = g_cached_slow_path;
+      
+      // 调试日志：确认快路径选择 + 优先级统计
+      static std::atomic<uint32_t> path_log{0};
+      static std::atomic<uint32_t> priority_stats[7] = {};  // 统计每个优先级的包数量
+      
+      priority_stats[priority].fetch_add(1);
+      
+      if (path_log.fetch_add(1) % 100 == 0) {
+        std::stringstream prio_ss;
+        prio_ss << "Priority-Distribution: ";
+        for (int i = 1; i <= 6; ++i) {
+          uint32_t count = priority_stats[i].load();
+          if (count > 0) {
+            prio_ss << "P" << i << "=" << count << " ";
+          }
+        }
+        
+        RTC_LOG(LS_INFO) << "[Converge-Scheduler-Debug] CachedFastPath=" 
+                         << static_cast<int>(fast_path) 
+                         << ", CachedSlowPath=" << static_cast<int>(slow_path)
+                         << " | " << prio_ss.str();
+      }
+      
+      // 调度逻辑：使用 SendVideo() 中计算的真实 P_i
+      if (priority <= 4) {
+        // 优先级 1-4：高优先级包，优先走快路径
+        int fast_path_capacity = (g_current_frame_capacity.find(fast_path) != g_current_frame_capacity.end())
+                                  ? g_current_frame_capacity[fast_path] : 18;
+        uint32_t fast_path_used = g_current_frame_allocated[fast_path].load();
+        
+        if (fast_path_used < static_cast<uint32_t>(fast_path_capacity)) {
+          selected_path = fast_path;
+          g_current_frame_allocated[fast_path].fetch_add(1);
+          
+          static std::atomic<uint32_t> high_prio_log{0};
+          if (high_prio_log.fetch_add(1) % 50 == 0) {
+            RTC_LOG(LS_INFO) << "[Converge-Scheduler] Priority-" << priority 
+                             << " -> FastPath" << static_cast<int>(fast_path)
+                             << " (used=" << fast_path_used << "/" << fast_path_capacity
+                             << ", KeyFrame=" << is_keyframe << ")";
+          }
+        } else {
+          // 快路径已满，溢出到慢路径
+          selected_path = slow_path;
+          g_current_frame_allocated[slow_path].fetch_add(1);
+          
+          static std::atomic<uint32_t> overflow_log{0};
+          if (overflow_log.fetch_add(1) % 5 == 0) {
+            RTC_LOG(LS_WARNING) << "[Converge-Scheduler-OVERFLOW] FastPath" 
+                                << static_cast<int>(fast_path) << " FULL! "
+                                << "Priority-" << priority 
+                                << " (used=" << fast_path_used << "/" << fast_path_capacity << ") "
+                                << " -> SlowPath" << static_cast<int>(slow_path)
+                                << " (KeyFrame=" << is_keyframe << ")";
+          }
+        }
+      } else {
+        // 优先级 6：普通媒体包，按 P_i 比例分配
+        // 选择利用率最低的路径
+        uint8_t best_path = fast_path;
+        double min_utilization = 1.0;
+        
+        for (const auto& [path_id, capacity] : g_current_frame_capacity) {
+          if (capacity <= 0) continue;
+          
+          uint32_t used = g_current_frame_allocated[path_id].load();
+          double utilization = static_cast<double>(used) / capacity;
+          
+          if (utilization < min_utilization && used < static_cast<uint32_t>(capacity)) {
+            min_utilization = utilization;
+            best_path = path_id;
+          }
+        }
+        
+        selected_path = best_path;
+        g_current_frame_allocated[best_path].fetch_add(1);
+      }
+    } else {
+      // 回退：没有 GCC 协调器或 P_i 未计算时使用简单轮询
+      static std::atomic<uint32_t> fallback_counter{0};
+      selected_path = (fallback_counter.fetch_add(1) % 2 == 0) ? 0 : 1;
+    }
+    
+    mp_data.path_id = selected_path;
     
     mp_data.mp_sequence_number = mp_sequence_number_++;
     
@@ -419,23 +542,6 @@ void RTPSenderVideo::AddRtpHeaderExtensions(const RTPVideoHeader& video_header,
     }
     
     packet->SetExtension<MultiPathExtension>(mp_data);
-    
-    // Converge: [TEST] Log PathID for routing verification
-    // 降低日志频率
-    static std::atomic<uint32_t> log_counter{0};
-    uint32_t log_count = log_counter.fetch_add(1);
-    if (log_count < 3 || log_count % 5000 == 0) {
-      RTC_LOG(LS_INFO) << "[Converge-SEND-VIDEO] Packet#" << log_count
-                       << ", PathID=" << static_cast<int>(mp_data.path_id)
-                       << ", MpSeq=" << mp_data.mp_sequence_number;
-    }
-  } else {
-    // 调试：扩展未注册时打印警告
-    static int warning_count = 0;
-    if (warning_count < 10) {  // 只打印前10次，避免刷屏
-      RTC_LOG(LS_WARNING) << "[Converge-DEBUG] MultiPath extension NOT registered! "
-                          << "Count: " << ++warning_count;
-    }
   }
 
   if (video_header.generic) {
@@ -751,6 +857,34 @@ bool RTPSenderVideo::SendVideo(int payload_type,
 
   if (num_packets == 0)
     return false;
+  
+  // Converge: 使用真实的 N（当前帧的包数量）计算 P_i
+  if (multipath_gcc_coordinator_ && num_packets > 0) {
+    // 新帧开始：重新计算 P_i、快路径、慢路径
+    if (num_packets != g_last_frame_packets || g_current_frame_capacity.empty()) {
+      g_current_frame_capacity = multipath_gcc_coordinator_->GetPathPacketAllocation(num_packets);
+      
+      // 【性能优化】在这里计算一次快路径/慢路径，缓存给该帧所有包使用
+      // 避免每个包都调用 GetFastPath()/GetSlowPath()（1800次/秒 → 30次/秒）
+      g_cached_fast_path = multipath_gcc_coordinator_->GetFastPath(num_packets, 1200);
+      g_cached_slow_path = multipath_gcc_coordinator_->GetSlowPath(num_packets, 1200);
+      
+      // 重置已分配计数器
+      for (const auto& [path_id, capacity] : g_current_frame_capacity) {
+        g_current_frame_allocated[path_id].store(0);
+      }
+      
+      g_last_frame_packets = num_packets;
+      
+      static std::atomic<uint32_t> frame_log_counter{0};
+      if (frame_log_counter.fetch_add(1) % 100 == 0) {
+        RTC_LOG(LS_INFO) << "[Converge-SendVideo] Frame with " << num_packets 
+                         << " packets, P_i recalculated, FastPath=" 
+                         << static_cast<int>(g_cached_fast_path)
+                         << ", SlowPath=" << static_cast<int>(g_cached_slow_path);
+      }
+    }
+  }
 
   bool first_frame = first_frame_sent_();
   std::vector<std::unique_ptr<RtpPacketToSend>> rtp_packets;

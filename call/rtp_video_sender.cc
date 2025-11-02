@@ -326,6 +326,10 @@ std::vector<RtpStreamSender> CreateRtpStreamSenders(
     }
     video_config.frame_transformer = frame_transformer;
     video_config.task_queue_factory = &env.task_queue_factory();
+    
+    // Converge: Pass multipath GCC coordinator for dynamic path selection
+    video_config.multipath_gcc_coordinator = transport->GetMultipathGccCoordinator();
+    
     auto sender_video = std::make_unique<RTPSenderVideo>(video_config);
     rtp_streams.emplace_back(std::move(rtp_rtcp), std::move(sender_video),
                              std::move(fec_generator));

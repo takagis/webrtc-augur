@@ -90,6 +90,9 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
     const FieldTrialsView* field_trials = nullptr;
     rtc::scoped_refptr<FrameTransformerInterface> frame_transformer;
     TaskQueueFactory* task_queue_factory = nullptr;
+    
+    // Converge: Multipath GCC coordinator for dynamic path selection
+    class MultipathGccCoordinator* multipath_gcc_coordinator = nullptr;
   };
 
   explicit RTPSenderVideo(const Config& config);
@@ -197,6 +200,9 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
 
   RTPSender* const rtp_sender_;
   Clock* const clock_;
+  
+  // Converge: Multipath GCC coordinator for dynamic path selection
+  class MultipathGccCoordinator* const multipath_gcc_coordinator_;
 
   // These members should only be accessed from within SendVideo() to avoid
   // potential race conditions.
