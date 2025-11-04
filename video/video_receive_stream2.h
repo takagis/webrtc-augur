@@ -373,6 +373,11 @@ class VideoReceiveStream2
   std::unique_ptr<TaskQueueBase, TaskQueueDeleter> decode_queue_;
 
   std::optional<uint32_t> last_decoded_rtp_timestamp_;
+
+  // Converge QoE: IFD（帧间延迟）追踪
+  Timestamp last_frame_render_time_ RTC_GUARDED_BY(worker_sequence_checker_) =
+      Timestamp::MinusInfinity();
+  int current_framerate_ RTC_GUARDED_BY(worker_sequence_checker_) = 30;  // 默认 30fps
 };
 
 }  // namespace internal

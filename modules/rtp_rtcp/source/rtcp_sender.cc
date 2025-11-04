@@ -35,6 +35,7 @@
 #include "modules/rtp_rtcp/source/ntp_time_util.h"
 #include "modules/rtp_rtcp/source/rtcp_packet.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/app.h"
+#include "modules/rtp_rtcp/source/rtcp_packet/converge_qoe.h"  // Converge QoE
 #include "modules/rtp_rtcp/source/rtcp_packet/bye.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/dlrr.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/extended_reports.h"
@@ -194,6 +195,7 @@ RTCPSender::RTCPSender(const Environment& env, Configuration config)
   builders_[kRtcpTmmbn] = &RTCPSender::BuildTMMBN;
   builders_[kRtcpNack] = &RTCPSender::BuildNACK;
   builders_[kRtcpAnyExtendedReports] = &RTCPSender::BuildExtendedReports;
+  builders_[kRtcpApp] = &RTCPSender::BuildAPP;  // Converge QoE
 }
 
 RTCPSender::~RTCPSender() {}
@@ -409,6 +411,15 @@ void RTCPSender::BuildSDES(const RtcpContext& /* ctx */, PacketSender& sender) {
 
   rtcp::Sdes sdes;
   sdes.AddCName(ssrc_, cname_);
+  
+  // Converge QoE: Add QoE data if available
+  if (converge_qoe_enabled_) {
+    sdes.AddConvergeQoe(ssrc_, converge_qoe_frame_rate_, converge_qoe_fast_path_id_);
+      RTC_LOG(LS_VERBOSE) << "[Converge-RTCP-SDES] Sending QoE: FPS="
+                          << static_cast<int>(converge_qoe_frame_rate_)
+                          << " FastPath=" << static_cast<int>(converge_qoe_fast_path_id_);
+  }
+  
   sender.AppendPacket(sdes);
 }
 
@@ -521,9 +532,30 @@ void RTCPSender::BuildTMMBN(const RtcpContext& /* ctx */,
 }
 
 void RTCPSender::BuildAPP(const RtcpContext& /* ctx */, PacketSender& sender) {
-  rtcp::App app;
-  app.SetSenderSsrc(ssrc_);
-  sender.AppendPacket(app);
+  // Converge QoE: Send APP packet with QoE feedback if data is available
+  if (converge_qoe_app_data_.has_value()) {
+    rtcp::ConvergeQoe qoe_app;
+    qoe_app.SetSenderSsrc(ssrc_);
+    qoe_app.SetQoeFeedback(
+      converge_qoe_app_data_->path_id,
+      converge_qoe_app_data_->alpha,
+      converge_qoe_app_data_->fcd_ms
+    );
+    sender.AppendPacket(qoe_app);
+    
+    RTC_LOG(LS_INFO) << "[Converge-RTCP-APP-Sent] Path" 
+                     << static_cast<int>(converge_qoe_app_data_->path_id)
+                     << " α=" << static_cast<int>(converge_qoe_app_data_->alpha)
+                     << " FCD=" << converge_qoe_app_data_->fcd_ms << "ms";
+    
+    // Clear data after sending
+    converge_qoe_app_data_.reset();
+  } else {
+    // Legacy: Send empty APP packet for compatibility
+    rtcp::App app;
+    app.SetSenderSsrc(ssrc_);
+    sender.AppendPacket(app);
+  }
 }
 
 void RTCPSender::BuildLossNotification(const RtcpContext& /* ctx */,
@@ -913,6 +945,35 @@ void RTCPSender::SetNextRtcpSendEvaluationDuration(TimeDelta duration) {
   // are using the callback method.
   if (schedule_next_rtcp_send_evaluation_function_)
     schedule_next_rtcp_send_evaluation_function_(duration);
+}
+
+// Converge QoE: Set frame rate and fast path ID to be sent in SDES
+void RTCPSender::SetConvergeQoeData(uint8_t frame_rate, uint8_t fast_path_id) {
+  MutexLock lock(&mutex_rtcp_sender_);
+  converge_qoe_frame_rate_ = frame_rate;
+  converge_qoe_fast_path_id_ = fast_path_id;
+  converge_qoe_enabled_ = true;
+  
+  // Log only when values change
+  static uint8_t last_fast_path_id = 0xFF;
+  if (fast_path_id != last_fast_path_id) {
+    RTC_LOG(LS_INFO) << "[Converge-QoE-Update] FPS=" << static_cast<int>(frame_rate)
+                     << " FastPath=" << static_cast<int>(fast_path_id);
+    last_fast_path_id = fast_path_id;
+  }
+}
+
+// Converge QoE: Set APP data (alpha, FCD) to be sent in next RTCP
+void RTCPSender::SetConvergeQoeAppData(uint8_t path_id, int8_t alpha, uint16_t fcd_ms) {
+  MutexLock lock(&mutex_rtcp_sender_);
+  converge_qoe_app_data_ = ConvergeQoeAppData{path_id, alpha, fcd_ms};
+  
+  // Set flag to include APP packet in next RTCP compound packet
+  SetFlag(kRtcpApp, true);
+  
+  RTC_LOG(LS_INFO) << "[Converge-QoE-APP-Set] Path" << static_cast<int>(path_id)
+                   << " α=" << static_cast<int>(alpha)
+                   << " FCD=" << fcd_ms << "ms (scheduled for next RTCP)";
 }
 
 }  // namespace webrtc

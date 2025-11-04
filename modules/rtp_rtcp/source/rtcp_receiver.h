@@ -131,6 +131,21 @@ class RTCPReceiver final {
 
   void SetNonSenderRttMeasurement(bool enabled);
   std::optional<TimeDelta> GetAndResetXrRrRtt();
+  
+  // Converge QoE: Get the latest QoE data from SDES (if available)
+  struct ConvergeQoeData {
+    uint8_t frame_rate;
+    uint8_t fast_path_id;
+  };
+  std::optional<ConvergeQoeData> GetAndConsumeConvergeQoeData();
+  
+  // Converge QoE: Get the latest QoE feedback from APP (receiver to sender)
+  struct QoeFeedback {
+    uint8_t path_id;
+    int8_t alpha;
+    uint16_t fcd_ms;
+  };
+  std::optional<QoeFeedback> GetAndConsumeQoeFeedback();
 
   // Called once per second on the worker thread to do rtt calculations.
   // Returns an optional rtt value if one is available.
@@ -399,6 +414,14 @@ class RTCPReceiver final {
   flat_map<uint32_t, RttStats> rtts_ RTC_GUARDED_BY(rtcp_receiver_lock_);
   // Non-sender Round-trip time per remote ssrc.
   flat_map<uint32_t, NonSenderRttStats> non_sender_rtts_
+      RTC_GUARDED_BY(rtcp_receiver_lock_);
+  
+  // Converge QoE: Cached QoE data from SDES
+  std::optional<ConvergeQoeData> cached_converge_qoe_data_
+      RTC_GUARDED_BY(rtcp_receiver_lock_);
+  
+  // Converge QoE: Cached QoE feedback from APP
+  std::optional<QoeFeedback> cached_qoe_feedback_
       RTC_GUARDED_BY(rtcp_receiver_lock_);
 
   // Report blocks per local source ssrc.

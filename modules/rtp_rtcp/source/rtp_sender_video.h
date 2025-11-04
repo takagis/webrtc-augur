@@ -93,6 +93,9 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
     
     // Converge: Multipath GCC coordinator for dynamic path selection
     class MultipathGccCoordinator* multipath_gcc_coordinator = nullptr;
+    
+    // Converge QoE: RTCP sender for sending QoE data via SDES
+    class RTCPSender* rtcp_sender = nullptr;
   };
 
   explicit RTPSenderVideo(const Config& config);
@@ -203,6 +206,7 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
   
   // Converge: Multipath GCC coordinator for dynamic path selection
   class MultipathGccCoordinator* const multipath_gcc_coordinator_;
+  class RTCPSender* const rtcp_sender_;  // Converge QoE
 
   // These members should only be accessed from within SendVideo() to avoid
   // potential race conditions.

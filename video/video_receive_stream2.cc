@@ -692,8 +692,10 @@ void VideoReceiveStream2::OnFrame(const VideoFrame& video_frame) {
   // inaccuracy but is still the best we can do in the absence of "frame
   // rendered" callback from the renderer.
   VideoFrameMetaData frame_meta(video_frame, env_.clock().CurrentTime());
+  uint32_t rtp_timestamp = video_frame.rtp_timestamp();
+
   call_->worker_thread()->PostTask(
-      SafeTask(task_safety_.flag(), [frame_meta, packet_infos, this]() {
+      SafeTask(task_safety_.flag(), [frame_meta, packet_infos, rtp_timestamp, this]() {
         RTC_DCHECK_RUN_ON(&worker_sequence_checker_);
         int64_t video_playout_ntp_ms;
         int64_t sync_offset_ms;
@@ -707,6 +709,25 @@ void VideoReceiveStream2::OnFrame(const VideoFrame& video_frame) {
         stats_proxy_.OnRenderedFrame(frame_meta);
         source_tracker_.OnFrameDelivered(packet_infos,
                                          frame_meta.decode_timestamp);
+
+        // Converge QoE: 计算 IFD（帧间延迟）并触发反馈
+        Timestamp t_current = frame_meta.decode_timestamp;
+        if (last_frame_render_time_.IsFinite()) {
+          TimeDelta ifd = t_current - last_frame_render_time_;
+          TimeDelta ifd_expected = TimeDelta::Millis(1000.0 / current_framerate_);
+
+          // 只在 IFD 超标时打印并触发反馈
+          if (ifd > ifd_expected) {
+            RTC_LOG(LS_WARNING) << "[Converge-QoE-IFD] LATE FRAME! "
+                                << "RTP_TS=" << rtp_timestamp
+                                << " IFD=" << ifd.ms() << "ms"
+                                << " Expected=" << ifd_expected.ms() << "ms";
+            
+            // 触发 QoE 反馈,传递 rtp_timestamp 以便计算该帧的 α
+            rtp_video_stream_receiver_.EnableQoeFeedbackForNextRtcp(rtp_timestamp);
+          }
+        }
+        last_frame_render_time_ = t_current;
       }));
 
   webrtc::MutexLock lock(&pending_resolution_mutex_);

@@ -54,12 +54,23 @@ namespace rtcp {
 namespace {
 const uint8_t kTerminatorTag = 0;
 const uint8_t kCnameTag = 1;
+const uint8_t kPrivTag = 8;  // PRIV type for private extensions
 
 size_t ChunkSize(const Sdes::Chunk& chunk) {
   // Chunk:
-  // SSRC/CSRC (4 bytes) | CNAME=1 (1 byte) | length (1 byte) | cname | padding.
+  // SSRC/CSRC (4 bytes) | CNAME=1 (1 byte) | length (1 byte) | cname
   size_t chunk_payload_size = 4 + 1 + 1 + chunk.cname.size();
-  size_t padding_size = 4 - (chunk_payload_size % 4);  // Minimum 1.
+  
+  // Converge QoE: Add PRIV item if present
+  // PRIV format: PRIV=8 (1) | length (1) | prefix_len (1) | prefix | data
+  if (chunk.has_converge_qoe) {
+    size_t prefix_len = 3;  // "cvg"
+    size_t priv_data_len = 2;  // frame_rate (1) + fast_path_id (1)
+    chunk_payload_size += 1 + 1 + 1 + prefix_len + priv_data_len;  // PRIV item
+  }
+  
+  // Padding to 32-bit boundary (Minimum 1 byte for terminator)
+  size_t padding_size = 4 - (chunk_payload_size % 4);
   return chunk_payload_size + padding_size;
 }
 }  // namespace
@@ -122,6 +133,23 @@ bool Sdes::Parse(const CommonHeader& packet) {
         cname_found = true;
         chunks[i].cname.assign(reinterpret_cast<const char*>(looking_at),
                                item_length);
+      } else if (item_type == kPrivTag) {
+        // Converge QoE: Parse PRIV extension
+        // Format: prefix_len (1) | prefix | data
+        if (item_length >= 4) {  // prefix_len(1) + "cvg"(3) = at least 4
+          uint8_t prefix_len = *looking_at;
+          if (prefix_len == 3 && item_length >= 5) {
+            // Check if prefix is "cvg"
+            if (looking_at[1] == 'c' && looking_at[2] == 'v' && looking_at[3] == 'g') {
+              // Parse frame_rate and fast_path_id
+              if (item_length >= 6) {
+                chunks[i].has_converge_qoe = true;
+                chunks[i].frame_rate = looking_at[4];
+                chunks[i].fast_path_id = looking_at[5];
+              }
+            }
+          }
+        }
       }
       looking_at += item_length;
     }
@@ -162,6 +190,28 @@ bool Sdes::AddCName(uint32_t ssrc, absl::string_view cname) {
   return true;
 }
 
+// Converge QoE: Add PRIV extension with frame_rate and fast_path_id
+bool Sdes::AddConvergeQoe(uint32_t ssrc, uint8_t frame_rate, uint8_t fast_path_id) {
+  // Find existing chunk with this SSRC or create new one
+  for (auto& chunk : chunks_) {
+    if (chunk.ssrc == ssrc) {
+      // Update existing chunk
+      size_t old_size = ChunkSize(chunk);
+      chunk.has_converge_qoe = true;
+      chunk.frame_rate = frame_rate;
+      chunk.fast_path_id = fast_path_id;
+      size_t new_size = ChunkSize(chunk);
+      block_length_ += (new_size - old_size);
+      return true;
+    }
+  }
+  
+  // No existing chunk, create new one (but without CNAME, which is not ideal)
+  // In practice, AddCName should be called first
+  RTC_LOG(LS_WARNING) << "AddConvergeQoe called without existing CNAME chunk for SSRC " << ssrc;
+  return false;
+}
+
 size_t Sdes::BlockLength() const {
   return block_length_;
 }
@@ -184,11 +234,31 @@ bool Sdes::Create(uint8_t* packet,
         &packet[*index + 5], static_cast<uint8_t>(chunk.cname.size()));
     memcpy(&packet[*index + 6], chunk.cname.data(), chunk.cname.size());
     *index += (6 + chunk.cname.size());
+    
+    // Converge QoE: Add PRIV extension if present
+    if (chunk.has_converge_qoe) {
+      const char* prefix = "cvg";
+      uint8_t prefix_len = 3;
+      uint8_t priv_data_len = 2;  // frame_rate + fast_path_id
+      uint8_t priv_item_len = 1 + prefix_len + priv_data_len;  // prefix_len(1) + prefix(3) + data(2) = 6
+      
+      ByteWriter<uint8_t>::WriteBigEndian(&packet[*index + 0], kPrivTag);
+      ByteWriter<uint8_t>::WriteBigEndian(&packet[*index + 1], priv_item_len);
+      ByteWriter<uint8_t>::WriteBigEndian(&packet[*index + 2], prefix_len);
+      memcpy(&packet[*index + 3], prefix, prefix_len);
+      ByteWriter<uint8_t>::WriteBigEndian(&packet[*index + 6], chunk.frame_rate);
+      ByteWriter<uint8_t>::WriteBigEndian(&packet[*index + 7], chunk.fast_path_id);
+      *index += (2 + priv_item_len);  // PRIV tag(1) + length(1) + item data(6) = 8
+    }
 
     // In each chunk, the list of items must be terminated by one or more null
     // octets. The next chunk must start on a 32-bit boundary.
-    // CNAME (1 byte) | length (1 byte) | name | padding.
-    size_t padding_size = 4 - ((6 + chunk.cname.size()) % 4);
+    // Calculate total chunk size (including PRIV if present)
+    size_t chunk_content_size = 6 + chunk.cname.size();
+    if (chunk.has_converge_qoe) {
+      chunk_content_size += 8;  // PRIV tag(1) + length(1) + prefix_len(1) + "cvg"(3) + data(2)
+    }
+    size_t padding_size = 4 - (chunk_content_size % 4);
     const int kPadding = 0;
     memset(packet + *index, kPadding, padding_size);
     *index += padding_size;

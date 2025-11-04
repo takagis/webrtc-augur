@@ -1030,6 +1030,10 @@ void RtpVideoStreamReceiver2::OnCompleteFrames(
 
     last_completed_picture_id_ =
         std::max(last_completed_picture_id_, frame->Id());
+    
+    // Converge QoE: 只在 IFD 超标时才计算 α (由 EnableQoeFeedbackForNextRtcp 触发)
+    // 移除无条件计算,避免正常帧覆盖 latest_qoe_data_
+    
     complete_frame_callback_->OnCompleteFrame(std::move(frame));
   }
 }
@@ -1210,7 +1214,11 @@ void RtpVideoStreamReceiver2::ReceivePacket(const RtpPacketReceived& packet) {
 
   // Converge: Parse MultiPath extension if present
   MultiPathExtensionData mp_data;
-  if (packet.GetExtension<MultiPathExtension>(&mp_data)) {
+  uint8_t path_id = 0;  // 默认 Path0
+  bool has_multipath_ext = packet.GetExtension<MultiPathExtension>(&mp_data);
+  
+  if (has_multipath_ext) {
+    path_id = mp_data.path_id;
     // Converge: 日志级别改为 VERBOSE，避免刷屏
     RTC_LOG(LS_VERBOSE) << "[Converge-RECV] Received packet with MultiPath extension: "
                         << "SSRC=" << packet.Ssrc()
@@ -1218,11 +1226,6 @@ void RtpVideoStreamReceiver2::ReceivePacket(const RtpPacketReceived& packet) {
                         << ", MpSeq=" << mp_data.mp_sequence_number
                         << ", MpTransportSeq=" << mp_data.mp_transport_sequence_number
                         << ", RTP_Seq=" << packet.SequenceNumber();
-    
-    // TODO(Converge): 这里需要：
-    // 1. 将数据包信息传递给路径管理器（模块二）
-    // 2. 更新路径统计信息
-    // 3. 用于 QoE 计算（Alpha 和 FCD）
   } else {
     // 调试：扩展未解析时打印警告（只打印前10个包）
     static int debug_count = 0;
@@ -1232,6 +1235,21 @@ void RtpVideoStreamReceiver2::ReceivePacket(const RtpPacketReceived& packet) {
                           << ", RTP_Seq=" << packet.SequenceNumber()
                           << ", Count: " << ++debug_count;
     }
+  }
+
+  // Converge QoE: 记录包到达信息
+  uint32_t rtp_timestamp = packet.Timestamp();
+  Timestamp arrival_time = env_.clock().CurrentTime();
+  
+  // 记录帧首包到达时间（用于 FCD）
+  if (frame_start_times_.find(rtp_timestamp) == frame_start_times_.end()) {
+    frame_start_times_.insert({rtp_timestamp, arrival_time});
+  }
+  
+  // 记录包到达信息（用于 α 计算）
+  if (has_multipath_ext) {
+    PacketArrivalInfo arrival_info{arrival_time, path_id};
+    frame_packet_arrivals_[rtp_timestamp].push_back(arrival_info);
   }
 
   if (packet.payload_size() == 0) {
@@ -1353,6 +1371,30 @@ bool RtpVideoStreamReceiver2::DeliverRtcp(const uint8_t* rtcp_packet,
 
   rtp_rtcp_->IncomingRtcpPacket(
       rtc::MakeArrayView(rtcp_packet, rtcp_packet_length));
+  
+  // Converge QoE: Check if we received QoE data in SDES
+  auto qoe_data = rtp_rtcp_->GetConvergeQoeData();
+  if (qoe_data.has_value()) {
+    OnConvergeQoeSdes(qoe_data->frame_rate, qoe_data->fast_path_id);
+  }
+  
+  // Converge QoE: Check if we need to send QoE feedback in next RTCP
+  {
+    MutexLock lock(&qoe_feedback_mutex_);
+    if (qoe_feedback_pending_ && latest_qoe_data_.has_value()) {
+      rtp_rtcp_->RtcpSender()->SetConvergeQoeAppData(
+          latest_qoe_data_->path_id,
+          latest_qoe_data_->alpha,
+          latest_qoe_data_->fcd_ms);
+      
+      qoe_feedback_pending_ = false;  // Clear flag after scheduling
+      
+      RTC_LOG(LS_INFO) << "[Converge-QoE-Feedback-Scheduled] Path" 
+                       << static_cast<int>(latest_qoe_data_->path_id)
+                       << " α=" << static_cast<int>(latest_qoe_data_->alpha)
+                       << " FCD=" << latest_qoe_data_->fcd_ms << "ms";
+    }
+  }
 
   std::optional<TimeDelta> rtt = rtp_rtcp_->LastRtt();
   if (!rtt.has_value()) {
@@ -1510,6 +1552,144 @@ void RtpVideoStreamReceiver2::UpdatePacketReceiveTimestamps(
     }
     RTC_LOG(LS_INFO) << ss.str();
     last_packet_log_ms_ = now.ms();
+  }
+}
+
+// Converge QoE: 接收来自 RTCP SDES 的 QoE 数据
+void RtpVideoStreamReceiver2::OnConvergeQoeSdes(uint8_t frame_rate, uint8_t fast_path_id) {
+  RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+  sender_frame_rate_ = frame_rate;
+  sender_fast_path_id_ = fast_path_id;
+  
+  RTC_LOG(LS_VERBOSE) << "[Converge-QoE-SDES-Received] FPS=" << static_cast<int>(frame_rate)
+                      << " FastPath=" << static_cast<int>(fast_path_id);
+}
+
+// Converge QoE: 设置标志以在下次 RTCP 中发送 QoE 反馈
+// 接收 rtp_timestamp,立即计算该帧的 α 值
+void RtpVideoStreamReceiver2::EnableQoeFeedbackForNextRtcp(uint32_t rtp_timestamp) {
+  // 注意:此函数可能在不同线程调用,需要切换到packet_sequence_checker线程
+  worker_queue_->PostTask([this, rtp_timestamp]() {
+    RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+    
+    // 检查该帧是否有包到达记录
+    if (frame_packet_arrivals_.find(rtp_timestamp) == frame_packet_arrivals_.end() ||
+        frame_packet_arrivals_[rtp_timestamp].empty()) {
+      RTC_LOG(LS_WARNING) << "[Converge-QoE-Feedback] No packet arrivals for RTP_TS=" 
+                          << rtp_timestamp;
+      return;
+    }
+    
+    // 推断快路径：包到达最早的路径
+    uint8_t fast_path_id = frame_packet_arrivals_[rtp_timestamp][0].path_id;
+    
+    // 立即计算 α 和 FCD
+    CalculateAndLogQoeMetrics(rtp_timestamp, fast_path_id);
+    
+    // 设置标志,表示需要在下次 RTCP 中发送
+    MutexLock lock(&qoe_feedback_mutex_);
+    qoe_feedback_pending_ = true;
+    
+    RTC_LOG(LS_INFO) << "[Converge-QoE-Feedback] Enabled for RTP_TS=" << rtp_timestamp;
+  });
+}
+
+void RtpVideoStreamReceiver2::CalculateAndLogQoeMetrics(
+    uint32_t rtp_timestamp,
+    uint8_t fast_path_id) {
+  RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+  
+  // 使用来自 SDES 的 fast_path_id 而不是推断的
+  fast_path_id = sender_fast_path_id_;
+  
+  // 1. 计算 FCD（帧构建延迟）
+  auto start_it = frame_start_times_.find(rtp_timestamp);
+  if (start_it == frame_start_times_.end()) {
+    return;  // 未找到帧开始时间
+  }
+  
+  Timestamp t_start = start_it->second;
+  Timestamp t_end = env_.clock().CurrentTime();
+  TimeDelta fcd = t_end - t_start;
+  
+  // 2. 计算 α（早到/迟到包统计）
+  int alpha = 0;
+  auto arrivals_it = frame_packet_arrivals_.find(rtp_timestamp);
+  if (arrivals_it != frame_packet_arrivals_.end()) {
+    const auto& arrivals = arrivals_it->second;
+    
+    // 找到快路径最后一个包的到达时间
+    Timestamp fast_path_last_time = Timestamp::MinusInfinity();
+    for (const auto& info : arrivals) {
+      if (info.path_id == fast_path_id) {
+        fast_path_last_time = std::max(fast_path_last_time, info.arrival_time);
+      }
+    }
+    
+    // 统计慢路径的早到/迟到包
+    if (fast_path_last_time.IsFinite()) {
+      int early_count = 0;
+      int late_count = 0;
+      
+      for (const auto& info : arrivals) {
+        if (info.path_id != fast_path_id) {
+          if (info.arrival_time < fast_path_last_time) {
+            early_count++;
+          } else {
+            late_count++;
+          }
+        }
+      }
+      
+      // 有迟到就只看迟到，否则看早到
+      if (late_count > 0) {
+        alpha = -late_count;
+      } else {
+        alpha = early_count;
+      }
+      
+      // 只在有迟到包时打印（异常情况）
+      if (late_count > 0) {
+        RTC_LOG(LS_INFO) << "[Converge-QoE-Alpha] RTP_TS=" << rtp_timestamp
+                         << " FastPath=" << static_cast<int>(fast_path_id)
+                         << " α=" << alpha
+                         << " (Early:" << early_count << " Late:" << late_count << ")";
+      }
+    }
+  }
+  
+  // 3. 缓存 QoE 数据用于反馈
+  // 找到慢路径的 path_id（非 fast_path_id 的路径）
+  uint8_t slow_path_id = (fast_path_id == 0) ? 1 : 0;
+  
+  int8_t alpha_int8 = static_cast<int8_t>(alpha);
+  uint16_t fcd_uint16 = static_cast<uint16_t>(fcd.ms());
+  
+  RTC_LOG(LS_INFO) << "[Converge-QoE-Store] RTP_TS=" << rtp_timestamp
+                   << " → Path" << static_cast<int>(slow_path_id) 
+                   << " α=" << static_cast<int>(alpha_int8)
+                   << " FCD=" << fcd_uint16 << "ms"
+                   << " (int=" << alpha << "→int8_t=" << static_cast<int>(alpha_int8) << ")";
+  
+  {
+    MutexLock lock(&qoe_feedback_mutex_);
+    latest_qoe_data_ = LatestQoeData{
+      .path_id = slow_path_id,
+      .alpha = alpha_int8,
+      .fcd_ms = fcd_uint16
+    };
+  }
+  
+  // 4. 清理数据
+  frame_start_times_.erase(rtp_timestamp);
+  frame_packet_arrivals_.erase(rtp_timestamp);
+  
+  // 保护：防止内存泄漏
+  if (frame_start_times_.size() > 100) {
+    frame_start_times_.erase(frame_start_times_.begin());
+  }
+  if (frame_packet_arrivals_.size() > 100) {
+    frame_packet_arrivals_.erase(frame_packet_arrivals_.begin());
   }
 }
 

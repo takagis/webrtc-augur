@@ -93,7 +93,6 @@ void MultipathGccCoordinator::OnTransportPacketsFeedback(
   }
   
   // Converge: 定期输出每条路径的码率（每3秒）
-  static std::atomic<uint32_t> feedback_count{0};
   static Timestamp last_bitrate_log = Timestamp::MinusInfinity();
   
   Timestamp now = env_.clock().CurrentTime();
@@ -407,7 +406,7 @@ TimeDelta MultipathGccCoordinator::GetPathRtt(uint8_t path_id) const {
 }
 
 std::map<uint8_t, int> MultipathGccCoordinator::GetPathPacketAllocation(
-    int total_packets) const {
+    int total_packets) {
   std::map<uint8_t, int> allocation;
   
   if (total_packets <= 0) {
@@ -474,6 +473,74 @@ std::map<uint8_t, int> MultipathGccCoordinator::GetPathPacketAllocation(
            << " +" << remaining << " (rounding)";
   }
   
+  // Converge QoE: 根据 α 反馈调整包分配
+  // 反馈的 path 通常是慢路径，P_target = P_target + α
+  // α<0 时减少该路径，α>0 时增加该路径
+  if (!path_feedback_.empty()) {
+    uint8_t fast_path = GetFastPath();
+    
+    for (const auto& [feedback_path_id, feedback] : path_feedback_) {
+      int8_t alpha = feedback.alpha;
+      if (alpha == 0) {
+        continue;  // 没有调整
+      }
+      
+      // 跳过没有分配的路径
+      if (allocation.find(feedback_path_id) == allocation.end()) {
+        RTC_LOG(LS_WARNING) << "[Converge-QoE-Adjust] Skip: Path" 
+                            << static_cast<int>(feedback_path_id) 
+                            << " not in allocation";
+        continue;
+      }
+      
+      // 确定对端路径（用于转移包）
+      // 通常是：反馈路径 vs 快路径
+      uint8_t other_path = (feedback_path_id == fast_path) 
+                           ? GetSlowPath() 
+                           : fast_path;
+      
+      if (allocation.find(other_path) == allocation.end()) {
+        RTC_LOG(LS_WARNING) << "[Converge-QoE-Adjust] Skip: OtherPath" 
+                            << static_cast<int>(other_path) 
+                            << " not in allocation";
+        continue;
+      }
+      
+      // 调整目标路径：P_target = P_target + α
+      int old_target_packets = allocation[feedback_path_id];
+      int new_target_packets = old_target_packets + alpha;
+      
+      // 确保不为负
+      if (new_target_packets < 0) {
+        new_target_packets = 0;
+      }
+      
+      int delta = new_target_packets - old_target_packets;  // 实际调整量
+      
+      // 相应地调整对端路径（转移包）
+      if (delta != 0) {
+        int old_other_packets = allocation[other_path];
+        int new_other_packets = old_other_packets - delta;
+        
+        // 确保对端路径不为负
+        if (new_other_packets < 0) {
+          delta = old_other_packets;  // 只能转移对端路径现有的包
+          new_other_packets = 0;
+          new_target_packets = old_target_packets + delta;
+        }
+        
+        allocation[feedback_path_id] = new_target_packets;
+        allocation[other_path] = new_other_packets;
+        
+        log_ss << " | QoE-Adjust: Path" << static_cast<int>(feedback_path_id) 
+               << " (" << old_target_packets << "→" << new_target_packets 
+               << ", α=" << static_cast<int>(alpha)
+               << "), Path" << static_cast<int>(other_path)
+               << " (" << old_other_packets << "→" << new_other_packets << ")";
+      }
+    }
+  }
+  
   // 验证总和（调试用）
   int total_check = 0;
   for (const auto& [path_id, count] : allocation) {
@@ -490,7 +557,130 @@ std::map<uint8_t, int> MultipathGccCoordinator::GetPathPacketAllocation(
   // 输出日志（由调用方控制频率）
   RTC_LOG(LS_INFO) << log_ss.str();
   
+  // Converge QoE: 检查 P=0 的路径并禁用
+  for (const auto& [path_id, packet_count] : allocation) {
+    if (packet_count == 0) {
+      // 不要禁用快路径
+      uint8_t fast_path = GetFastPath();
+      if (path_id != fast_path) {
+        DisablePath(path_id);
+      }
+    }
+  }
+  
   return allocation;
+}
+
+// Converge QoE: 接收来自接收端的 QoE 反馈
+void MultipathGccCoordinator::OnQoeFeedback(uint8_t path_id, 
+                                             int8_t alpha, 
+                                             uint16_t fcd_ms) {
+  RTC_LOG(LS_INFO) << "[Converge-QoE-Feedback-Received] Path" 
+                   << static_cast<int>(path_id)
+                   << " α=" << static_cast<int>(alpha)
+                   << " FCD=" << fcd_ms << "ms";
+  
+  // 存储反馈数据
+  PathFeedback& feedback = path_feedback_[path_id];
+  feedback.alpha = alpha;
+  feedback.fcd_ms = fcd_ms;
+  feedback.last_feedback_time = env_.clock().CurrentTime();
+  
+  RTC_LOG(LS_INFO) << "[Converge-QoE-Feedback-Stored] Path" 
+                   << static_cast<int>(path_id)
+                   << " stored: α=" << static_cast<int>(feedback.alpha)
+                   << " FCD=" << feedback.fcd_ms << "ms";
+  
+  // 每次收到反馈时检查是否可以重新启用禁用的路径
+  CheckPathReenabling();
+}
+
+// Converge QoE: 禁用路径（当 P_slow = 0 时调用）
+void MultipathGccCoordinator::DisablePath(uint8_t path_id) {
+  auto it = gcc_instances_.find(path_id);
+  if (it == gcc_instances_.end()) {
+    return;
+  }
+  
+  GccInstance& instance = it->second;
+  if (instance.state == PathState::kDisabled) {
+    return;  // 已经禁用
+  }
+  
+  instance.state = PathState::kDisabled;
+  instance.disable_time = env_.clock().CurrentTime();
+  instance.probing_packet_count = 0;
+  
+  RTC_LOG(LS_WARNING) << "[Converge-Path-Disable] Path" << static_cast<int>(path_id)
+                      << " DISABLED (P=0)";
+}
+
+// Converge QoE: 启用路径
+void MultipathGccCoordinator::EnablePath(uint8_t path_id) {
+  auto it = gcc_instances_.find(path_id);
+  if (it == gcc_instances_.end()) {
+    return;
+  }
+  
+  GccInstance& instance = it->second;
+  if (instance.state == PathState::kActive) {
+    return;  // 已经活跃
+  }
+  
+  instance.state = PathState::kActive;
+  instance.probing_packet_count = 0;
+  
+  RTC_LOG(LS_WARNING) << "[Converge-Path-Enable] Path" << static_cast<int>(path_id)
+                      << " ENABLED";
+}
+
+// Converge QoE: 检查路径是否被禁用
+bool MultipathGccCoordinator::IsPathDisabled(uint8_t path_id) const {
+  auto it = gcc_instances_.find(path_id);
+  if (it == gcc_instances_.end()) {
+    return false;
+  }
+  return it->second.state == PathState::kDisabled;
+}
+
+// Converge QoE: 检查并重新启用满足条件的路径
+// 条件：(RTT_fast - RTT_slow) / 2 <= FCD
+void MultipathGccCoordinator::CheckPathReenabling() {
+  uint8_t fast_path = GetFastPath();
+  
+  // 获取快路径 RTT
+  auto fast_it = gcc_instances_.find(fast_path);
+  if (fast_it == gcc_instances_.end()) {
+    return;
+  }
+  TimeDelta rtt_fast = fast_it->second.rtt;
+  
+  // 检查所有禁用的路径
+  for (auto& [path_id, instance] : gcc_instances_) {
+    if (instance.state != PathState::kDisabled) {
+      continue;
+    }
+    
+    // 获取该路径的最新 FCD 反馈
+    auto feedback_it = path_feedback_.find(path_id);
+    if (feedback_it == path_feedback_.end()) {
+      continue;  // 没有反馈数据
+    }
+    
+    TimeDelta rtt_slow = instance.rtt;
+    uint16_t fcd_ms = feedback_it->second.fcd_ms;
+    TimeDelta fcd = TimeDelta::Millis(fcd_ms);
+    
+    // 重新启用条件：(RTT_fast - RTT_slow) / 2 <= FCD
+    TimeDelta rtt_diff_half = (rtt_fast - rtt_slow) / 2;
+    
+    if (rtt_diff_half <= fcd) {
+      RTC_LOG(LS_WARNING) << "[Converge-Path-Reenable] Path" << static_cast<int>(path_id)
+                          << " RTT_diff/2=" << rtt_diff_half.ms() << "ms"
+                          << " <= FCD=" << fcd.ms() << "ms";
+      EnablePath(path_id);
+    }
+  }
 }
 
 }  // namespace webrtc

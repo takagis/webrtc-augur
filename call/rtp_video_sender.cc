@@ -50,6 +50,7 @@
 #include "api/video/video_layers_allocation.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
+#include "call/multipath_gcc_coordinator.h"  // Converge QoE: for OnQoeFeedback()
 #include "call/rtp_config.h"
 #include "call/rtp_payload_params.h"
 #include "call/rtp_transport_controller_send_interface.h"
@@ -329,6 +330,7 @@ std::vector<RtpStreamSender> CreateRtpStreamSenders(
     
     // Converge: Pass multipath GCC coordinator for dynamic path selection
     video_config.multipath_gcc_coordinator = transport->GetMultipathGccCoordinator();
+    video_config.rtcp_sender = rtp_rtcp->RtcpSender();  // Converge QoE
     
     auto sender_video = std::make_unique<RTPSenderVideo>(video_config);
     rtp_streams.emplace_back(std::move(rtp_rtcp), std::move(sender_video),
@@ -729,8 +731,21 @@ DataRate RtpVideoSender::GetPostEncodeOverhead() const {
 
 void RtpVideoSender::DeliverRtcp(const uint8_t* packet, size_t length) {
   // Runs on a network thread.
-  for (const RtpStreamSender& stream : rtp_streams_)
+  for (const RtpStreamSender& stream : rtp_streams_) {
     stream.rtp_rtcp->IncomingRtcpPacket(rtc::MakeArrayView(packet, length));
+    
+    // Converge QoE: Check for QoE feedback and forward to coordinator
+    auto qoe_feedback = stream.rtp_rtcp->GetQoeFeedback();
+    if (qoe_feedback.has_value()) {
+      auto* coordinator = transport_->GetMultipathGccCoordinator();
+      if (coordinator) {
+        coordinator->OnQoeFeedback(
+            qoe_feedback->path_id,
+            qoe_feedback->alpha,
+            qoe_feedback->fcd_ms);
+      }
+    }
+  }
 }
 
 void RtpVideoSender::ConfigureSsrcs(

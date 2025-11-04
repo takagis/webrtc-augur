@@ -28,6 +28,10 @@ class Sdes : public RtcpPacket {
   struct Chunk {
     uint32_t ssrc;
     std::string cname;
+    // Converge QoE: PRIV extension for frame_rate and fast_path_id
+    bool has_converge_qoe = false;
+    uint8_t frame_rate = 0;
+    uint8_t fast_path_id = 0;
   };
   static constexpr uint8_t kPacketType = 202;
   static constexpr size_t kMaxNumberOfChunks = 0x1f;
@@ -39,6 +43,9 @@ class Sdes : public RtcpPacket {
   bool Parse(const CommonHeader& packet);
 
   bool AddCName(uint32_t ssrc, absl::string_view cname);
+  
+  // Converge QoE: Add PRIV extension with frame_rate and fast_path_id
+  bool AddConvergeQoe(uint32_t ssrc, uint8_t frame_rate, uint8_t fast_path_id);
 
   const std::vector<Chunk>& chunks() const { return chunks_; }
 

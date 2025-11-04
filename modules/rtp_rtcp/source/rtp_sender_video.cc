@@ -11,6 +11,7 @@
 #include "modules/rtp_rtcp/source/rtp_sender_video.h"
 
 #include <stdlib.h>
+#include "modules/rtp_rtcp/source/rtcp_sender.h"  // Converge QoE: for SetConvergeQoeData()
 #include <string.h>
 
 #include <atomic>
@@ -184,6 +185,7 @@ RTPSenderVideo::RTPSenderVideo(const Config& config)
     : rtp_sender_(config.rtp_sender),
       clock_(config.clock),
       multipath_gcc_coordinator_(config.multipath_gcc_coordinator),
+      rtcp_sender_(config.rtcp_sender),
       retransmission_settings_(
           config.enable_retransmit_all_layers
               ? kRetransmitAllLayers
@@ -875,6 +877,13 @@ bool RTPSenderVideo::SendVideo(int payload_type,
       }
       
       g_last_frame_packets = num_packets;
+      
+      // Converge QoE: Update RTCP SDES with frame rate and fast path ID
+      // Assuming 30 FPS as default (could be made configurable)
+      if (rtcp_sender_) {
+        uint8_t estimated_fps = 30;  // TODO: Get from video encoder
+        rtcp_sender_->SetConvergeQoeData(estimated_fps, g_cached_fast_path);
+      }
       
       static std::atomic<uint32_t> frame_log_counter{0};
       if (frame_log_counter.fetch_add(1) % 100 == 0) {

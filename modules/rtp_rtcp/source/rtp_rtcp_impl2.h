@@ -112,6 +112,19 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
   void SetMid(absl::string_view mid) override;
 
   RTCPSender::FeedbackState GetFeedbackState();
+  
+  // Converge QoE: Access to RTCPSender for setting QoE data
+  RTCPSender* RtcpSender() { return &rtcp_sender_; }
+  
+  // Converge QoE: Get QoE data from RTCP SDES (sender to receiver)
+  std::optional<RTCPReceiver::ConvergeQoeData> GetConvergeQoeData() {
+    return rtcp_receiver_.GetAndConsumeConvergeQoeData();
+  }
+  
+  // Converge QoE: Get QoE feedback from RTCP APP (receiver to sender)
+  std::optional<RTCPReceiver::QoeFeedback> GetQoeFeedback() {
+    return rtcp_receiver_.GetAndConsumeQoeFeedback();
+  }
 
   void SetRtxSendStatus(int mode) override;
   int RtxSendStatus() const override;

@@ -182,6 +182,14 @@ class RTCPSender final {
       std::vector<std::unique_ptr<rtcp::RtcpPacket>> rtcp_packets)
       RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
 
+  // Converge QoE: Set frame rate and fast path ID to be sent in SDES
+  void SetConvergeQoeData(uint8_t frame_rate, uint8_t fast_path_id)
+      RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
+  
+  // Converge QoE: Set QoE APP data (alpha, FCD) to be sent in next RTCP
+  void SetConvergeQoeAppData(uint8_t path_id, int8_t alpha, uint16_t fcd_ms)
+      RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
+
  private:
   class RtcpContext;
   class PacketSender;
@@ -302,6 +310,20 @@ class RTCPSender final {
 
   std::map<int8_t, int> rtp_clock_rates_khz_ RTC_GUARDED_BY(mutex_rtcp_sender_);
   int8_t last_payload_type_ RTC_GUARDED_BY(mutex_rtcp_sender_);
+
+  // Converge QoE: Store frame rate and fast path ID for SDES
+  uint8_t converge_qoe_frame_rate_ RTC_GUARDED_BY(mutex_rtcp_sender_) = 0;
+  uint8_t converge_qoe_fast_path_id_ RTC_GUARDED_BY(mutex_rtcp_sender_) = 0;
+  bool converge_qoe_enabled_ RTC_GUARDED_BY(mutex_rtcp_sender_) = false;
+  
+  // Converge QoE: Store APP data (alpha, FCD) for next RTCP
+  struct ConvergeQoeAppData {
+    uint8_t path_id;
+    int8_t alpha;
+    uint16_t fcd_ms;
+  };
+  std::optional<ConvergeQoeAppData> converge_qoe_app_data_
+      RTC_GUARDED_BY(mutex_rtcp_sender_);
 
   std::optional<VideoBitrateAllocation> CheckAndUpdateLayerStructure(
       const VideoBitrateAllocation& bitrate) const

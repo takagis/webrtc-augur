@@ -56,6 +56,15 @@ class MultipathGccCoordinator {
   // Converge: 获取当前可用路径数量（用于动态路径选择）
   int GetAvailablePathCount() const;
 
+  // Converge QoE: 接收来自接收端的 QoE 反馈（α, FCD）
+  void OnQoeFeedback(uint8_t path_id, int8_t alpha, uint16_t fcd_ms);
+
+  // Converge QoE: 路径状态管理
+  void DisablePath(uint8_t path_id);   // 禁用路径
+  void EnablePath(uint8_t path_id);    // 启用路径
+  bool IsPathDisabled(uint8_t path_id) const;  // 检查路径是否被禁用
+  void CheckPathReenabling();          // 检查并重新启用满足条件的路径
+
   // Converge: 根据 Algorithm 1 计算快路径（completion time 最小的路径）
   // cpt_i = (N * k / rate_i) + (rtt_i / 2)
   // N: 待发送的包数量（如果为 0 则使用默认估算值 20）
@@ -71,9 +80,16 @@ class MultipathGccCoordinator {
   // Converge: 计算每条路径的包分配数量 P_i
   // P_i = (S_i / Σ S_j) × N
   // 返回 map<path_id, packet_count>
-  std::map<uint8_t, int> GetPathPacketAllocation(int total_packets) const;
+  std::map<uint8_t, int> GetPathPacketAllocation(int total_packets);
 
  private:
+  // Converge QoE: 路径状态
+  enum class PathState {
+    kActive,      // 活跃状态：正常发送数据
+    kDisabled,    // 禁用状态：P=0，只发送探测包
+    kProbing      // 探测状态：发送探测包中
+  };
+
   // GCC 实例信息
   struct GccInstance {
     std::unique_ptr<GoogCcNetworkController> controller;
@@ -81,6 +97,18 @@ class MultipathGccCoordinator {
     Timestamp last_update_time = Timestamp::MinusInfinity();
     TimeDelta rtt = TimeDelta::Zero();  // 路径的 RTT
     bool is_active = true;
+    
+    // Converge QoE: 路径状态管理
+    PathState state = PathState::kActive;
+    Timestamp disable_time = Timestamp::MinusInfinity();  // 禁用时间
+    int probing_packet_count = 0;  // 已发送的探测包数量
+  };
+
+  // Converge QoE: 路径反馈数据
+  struct PathFeedback {
+    int8_t alpha = 0;           // α 值：正值表示早到，负值表示迟到
+    uint16_t fcd_ms = 0;        // FCD (Frame Construction Delay) 毫秒
+    Timestamp last_feedback_time = Timestamp::MinusInfinity();  // 最后一次反馈时间
   };
 
   const Environment env_;
@@ -88,6 +116,9 @@ class MultipathGccCoordinator {
   
   // path_id -> GCC 实例
   std::map<uint8_t, GccInstance> gcc_instances_;
+  
+  // Converge QoE: path_id -> 反馈数据
+  std::map<uint8_t, PathFeedback> path_feedback_;
   
   // Converge: transport_seq -> PathID 映射表
   // 使用环形缓冲区，最多保存最近 10000 个映射（覆盖约 60 秒的数据）

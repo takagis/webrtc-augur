@@ -67,6 +67,7 @@ rtc_library("rtp_rtcp_format") {
     "source/corruption_detection_extension.cc",
     "source/rtcp_packet.cc",
     "source/rtcp_packet/app.cc",
+    "source/rtcp_packet/converge_qoe.cc",  # Converge QoE
     "source/rtcp_packet/bye.cc",
     "source/rtcp_packet/common_header.cc",
     "source/rtcp_packet/compound_packet.cc",

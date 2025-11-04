@@ -39,10 +39,12 @@
 #include "modules/rtp_rtcp/include/report_block_data.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
 #include "modules/rtp_rtcp/source/ntp_time_util.h"
+#include "modules/rtp_rtcp/source/byte_io.h"  // Converge QoE: ByteReader
 #include "modules/rtp_rtcp/source/rtcp_packet/app.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/bye.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/common_header.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/congestion_control_feedback.h"
+#include "modules/rtp_rtcp/source/rtcp_packet/converge_qoe.h"  // Converge QoE
 #include "modules/rtp_rtcp/source/rtcp_packet/dlrr.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/extended_reports.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/fir.h"
@@ -148,6 +150,20 @@ struct RTCPReceiver::PacketInformation {
   std::vector<uint16_t> nack_sequence_numbers;
   std::vector<ReportBlockData> report_block_datas;
   std::optional<TimeDelta> rtt;
+  
+  // Converge QoE: SDES extension data
+  bool has_converge_qoe = false;
+  uint8_t converge_qoe_frame_rate = 0;
+  uint8_t converge_qoe_fast_path_id = 0;
+  
+  // Converge QoE: APP feedback data (receiver to sender)
+  struct PathQoeFeedback {
+    uint8_t path_id;
+    int8_t alpha;
+    uint16_t fcd_ms;
+  };
+  std::optional<PathQoeFeedback> converge_qoe_feedback;
+  
   uint32_t receiver_estimated_max_bitrate_bps = 0;
   std::unique_ptr<rtcp::TransportFeedback> transport_feedback;
   std::optional<rtcp::CongestionControlFeedback> congestion_control_feedback;
@@ -742,6 +758,24 @@ bool RTCPReceiver::HandleSdes(const CommonHeader& rtcp_block,
   for (const rtcp::Sdes::Chunk& chunk : sdes.chunks()) {
     if (cname_callback_)
       cname_callback_->OnCname(chunk.ssrc, chunk.cname);
+    
+    // Converge QoE: Handle QoE data from SDES PRIV extension
+    if (chunk.has_converge_qoe) {
+      RTC_LOG(LS_VERBOSE) << "[Converge-RTCP-SDES] Received QoE: FPS=" 
+                          << static_cast<int>(chunk.frame_rate) 
+                          << " FastPath=" << static_cast<int>(chunk.fast_path_id);
+      
+      // Store QoE data in packet_information for use by upper layers
+      packet_information->converge_qoe_frame_rate = chunk.frame_rate;
+      packet_information->converge_qoe_fast_path_id = chunk.fast_path_id;
+      packet_information->has_converge_qoe = true;
+      
+      // Cache for consumption by GetAndConsumeConvergeQoeData()
+      cached_converge_qoe_data_ = ConvergeQoeData{
+        .frame_rate = chunk.frame_rate,
+        .fast_path_id = chunk.fast_path_id
+      };
+    }
   }
   packet_information->packet_type_flags |= kRtcpSdes;
 
@@ -789,6 +823,39 @@ bool RTCPReceiver::HandleApp(const rtcp::CommonHeader& rtcp_block,
     // RemoteEstimate is not a standard RTCP message. Failing to parse it
     // doesn't indicates RTCP packet is invalid. It may indicate sender happens
     // to use the same id for a different message. Thus don't return false.
+  }
+  
+  // Converge QoE: Parse ConvergeQoe APP packet
+  if (app.name() == rtcp::ConvergeQoe::kName &&
+      app.sub_type() == rtcp::ConvergeQoe::kVersion) {
+    const uint8_t* data = app.data();
+    size_t data_size = app.data_size();
+    
+    // Verify minimum data size (version + path_id + alpha + fcd_ms)
+    if (data_size >= rtcp::ConvergeQoe::kDataSize) {
+      uint8_t version = data[0];
+      uint8_t path_id = data[1];
+      int8_t alpha = static_cast<int8_t>(data[2]);  // unsigned to signed
+      uint16_t fcd_ms = (static_cast<uint16_t>(data[3]) << 8) | data[4];
+      
+      if (version == rtcp::ConvergeQoe::kVersion) {
+        packet_information->converge_qoe_feedback = 
+            PacketInformation::PathQoeFeedback{path_id, alpha, fcd_ms};
+        
+        // Cache for consumption by GetAndConsumeQoeFeedback()
+        // Note: Already holding rtcp_receiver_lock_ (declared by RTC_EXCLUSIVE_LOCKS_REQUIRED)
+        cached_qoe_feedback_ = QoeFeedback{
+          .path_id = path_id,
+          .alpha = alpha,
+          .fcd_ms = fcd_ms
+        };
+        
+        RTC_LOG(LS_INFO) << "[Converge-RTCP-APP-Received] Path" 
+                         << static_cast<int>(path_id)
+                         << " α=" << static_cast<int>(alpha)
+                         << " FCD=" << fcd_ms << "ms";
+      }
+    }
   }
 
   return true;
@@ -1249,6 +1316,24 @@ bool RTCPReceiver::RtcpRrTimeoutLocked(Timestamp now) {
 bool RTCPReceiver::RtcpRrSequenceNumberTimeoutLocked(Timestamp now) {
   return ResetTimestampIfExpired(now, last_increased_sequence_number_,
                                  report_interval_);
+}
+
+// Converge QoE: Get and consume cached QoE data
+std::optional<RTCPReceiver::ConvergeQoeData> 
+RTCPReceiver::GetAndConsumeConvergeQoeData() {
+  MutexLock lock(&rtcp_receiver_lock_);
+  std::optional<ConvergeQoeData> result = cached_converge_qoe_data_;
+  cached_converge_qoe_data_.reset();  // Consume (clear after reading)
+  return result;
+}
+
+// Converge QoE: Get and consume cached QoE feedback from APP
+std::optional<RTCPReceiver::QoeFeedback> 
+RTCPReceiver::GetAndConsumeQoeFeedback() {
+  MutexLock lock(&rtcp_receiver_lock_);
+  std::optional<QoeFeedback> result = cached_qoe_feedback_;
+  cached_qoe_feedback_.reset();  // Consume (clear after reading)
+  return result;
 }
 
 }  // namespace webrtc

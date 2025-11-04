@@ -144,6 +144,13 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
     RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
     return frame_counter_.GetUniqueSeen();
   }
+  
+  // Converge QoE: Update QoE data from RTCP SDES
+  void OnConvergeQoeSdes(uint8_t frame_rate, uint8_t fast_path_id);
+  
+  // Converge QoE: Enable QoE feedback for next RTCP packet
+  // 接收 rtp_timestamp,内部计算该帧的 α 值
+  void EnableQoeFeedbackForNextRtcp(uint32_t rtp_timestamp);
 
   // Implements RtpPacketSinkInterface.
   void OnRtpPacket(const RtpPacketReceived& packet) override;
@@ -485,6 +492,42 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   };
   std::array<CorruptionDetectionLayerState, kMaxSpatialLayers>
       last_corruption_detection_state_by_layer_;
+
+  // Converge QoE: 包到达信息
+  struct PacketArrivalInfo {
+    Timestamp arrival_time;
+    uint8_t path_id;
+  };
+
+  // 追踪每帧首包到达时间（用于 FCD 计算）
+  std::map<uint32_t, Timestamp> frame_start_times_
+      RTC_GUARDED_BY(packet_sequence_checker_);
+
+  // 追踪每帧的包到达信息（用于 α 计算）
+  std::map<uint32_t, std::vector<PacketArrivalInfo>> frame_packet_arrivals_
+      RTC_GUARDED_BY(packet_sequence_checker_);
+
+  // Converge QoE: 来自发送端的 SDES 数据
+  uint8_t sender_frame_rate_ RTC_GUARDED_BY(packet_sequence_checker_) = 30;
+  uint8_t sender_fast_path_id_ RTC_GUARDED_BY(packet_sequence_checker_) = 0;
+  
+  // Converge QoE: 缓存最新的 QoE 数据用于反馈
+  struct LatestQoeData {
+    uint8_t path_id;
+    int8_t alpha;
+    uint16_t fcd_ms;
+  };
+  Mutex qoe_feedback_mutex_;
+  std::optional<LatestQoeData> latest_qoe_data_
+      RTC_GUARDED_BY(qoe_feedback_mutex_);
+  
+  // Converge QoE: 标记是否需要在下次 RTCP 中发送反馈
+  bool qoe_feedback_pending_ RTC_GUARDED_BY(qoe_feedback_mutex_) = false;
+
+  // 计算并记录 FCD 和 α
+  void CalculateAndLogQoeMetrics(uint32_t rtp_timestamp,
+                                  uint8_t fast_path_id)
+      RTC_RUN_ON(packet_sequence_checker_);
 };
 
 }  // namespace webrtc

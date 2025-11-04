@@ -62,7 +62,6 @@ bool MultipathRtpTransport::SendRtpPacket(rtc::CopyOnWriteBuffer* packet,
 
   // Extract PathID from the packet
   uint8_t path_id = ExtractPathId(*packet);
-  uint8_t original_path_id = path_id;
 
   // Converge: 动态适应 - 如果只有一条路径可用，强制使用 PathID=0
   if (multipath_gcc_coordinator_ && path_id != 0) {
