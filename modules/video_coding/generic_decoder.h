@@ -70,6 +70,18 @@ class VCMDecodedFrameCallback : public DecodedImageCallback {
   void Map(FrameInfo frameInfo);
   void ClearTimestampMap();
 
+  // Augur: Optional hooks to report capture/render timestamps for E2E latency.
+  // These are intentionally generic callbacks to avoid coupling to specific
+  // components. They can be wired by higher layers to forward to the desired
+  // subsystem (e.g., RemoteEstimatorProxy).
+  using CaptureTimeCallback =
+      std::function<void(uint32_t rtp_timestamp, Timestamp capture_time)>;
+  using RenderTimeCallback =
+      std::function<void(uint32_t rtp_timestamp, Timestamp render_time)>;
+
+  void SetCaptureTimeCallback(CaptureTimeCallback cb);
+  void SetRenderTimeCallback(RenderTimeCallback cb);
+
  private:
   std::pair<absl::optional<FrameInfo>, size_t> FindFrameInfo(
       uint32_t rtp_timestamp) RTC_EXCLUSIVE_LOCKS_REQUIRED(lock_);
@@ -86,6 +98,10 @@ class VCMDecodedFrameCallback : public DecodedImageCallback {
   Mutex lock_;
   std::deque<FrameInfo> frame_infos_ RTC_GUARDED_BY(lock_);
   int64_t ntp_offset_;
+
+  // Augur: Optional callbacks for E2E latency taps.
+  CaptureTimeCallback capture_time_cb_ RTC_GUARDED_BY(lock_);
+  RenderTimeCallback render_time_cb_ RTC_GUARDED_BY(lock_);
 };
 
 class VCMGenericDecoder {

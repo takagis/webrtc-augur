@@ -29,6 +29,8 @@ rtc_library("remote_bitrate_estimator") {
     "remote_bitrate_estimator_single_stream.h",
     "remote_estimator_proxy.cc",
     "remote_estimator_proxy.h",
+    "e2e_latency_registry.cc",
+    "e2e_latency_registry.h",
     "test/bwe_test_logging.h",
   ]
 

@@ -352,9 +352,25 @@ void RTPSenderVideo::AddRtpHeaderExtensions(const RTPVideoHeader& video_header,
     packet->SetExtension<PlayoutDelayLimits>(*current_playout_delay_);
   }
 
-  if (first_packet && video_header.absolute_capture_time.has_value()) {
-    packet->SetExtension<AbsoluteCaptureTimeExtension>(
-        *video_header.absolute_capture_time);
+  // Augur-ACT: Log and attach ACT on first packet if available (limited logging)
+  if (first_packet) {
+    static int64_t act_first_pkt_counter = 0;
+    if (video_header.absolute_capture_time.has_value()) {
+      packet->SetExtension<AbsoluteCaptureTimeExtension>(
+          *video_header.absolute_capture_time);
+      if (++act_first_pkt_counter % 200 == 0) {
+        RTC_LOG(LS_INFO) << "[Augur-ACT-Send] Attached ACT on first packet: "
+                         << "rtp_ts=" << packet->Timestamp()
+                         << ", ntp_ms=" << UQ32x32ToInt64Ms(
+                                video_header.absolute_capture_time
+                                    ->absolute_capture_timestamp);
+      }
+    } else {
+      if (++act_first_pkt_counter % 200 == 0) {
+        RTC_LOG(LS_INFO) << "[Augur-ACT-Send] First packet missing ACT before SetExtension: "
+                         << "rtp_ts=" << packet->Timestamp();
+      }
+    }
   }
 
   if (video_header.generic) {
@@ -541,14 +557,47 @@ bool RTPSenderVideo::SendVideo(int payload_type,
   }
 
   // Let `absolute_capture_time_sender_` decide if the extension should be sent.
+  // Augur-ACT: For first packet of each frame, force sending ACT to ensure
+  // proper D2D delay calculation. This is important because receivers need
+  // at least one ACT per frame to interpolate capture time for other packets.
   if (video_header.absolute_capture_time.has_value()) {
+    static int64_t act_decide_counter = 0;
+    static uint32_t last_rtp_timestamp = 0;
+    auto before = video_header.absolute_capture_time;
+    
+    // Check if this is a new frame (RTP timestamp changed)
+    bool is_new_frame = (single_packet->Timestamp() != last_rtp_timestamp);
+    last_rtp_timestamp = single_packet->Timestamp();
+    
+    // Force send ACT for first packet of each frame
+    bool force_send = is_new_frame;
+    
     video_header.absolute_capture_time =
         absolute_capture_time_sender_.OnSendPacket(
             AbsoluteCaptureTimeSender::GetSource(single_packet->Ssrc(), csrcs),
             single_packet->Timestamp(), kVideoPayloadTypeFrequency,
             NtpTime(
                 video_header.absolute_capture_time->absolute_capture_timestamp),
-            video_header.absolute_capture_time->estimated_capture_clock_offset);
+            video_header.absolute_capture_time->estimated_capture_clock_offset,
+            force_send);
+    if (++act_decide_counter % 200 == 0) {
+      RTC_LOG(LS_INFO) << "[Augur-ACT-Send] OnSendPacket result: "
+                       << (video_header.absolute_capture_time.has_value()
+                               ? "send"
+                               : "skip")
+                       << ", rtp_ts=" << single_packet->Timestamp()
+                       << ", had_before=" << (before.has_value() ? 1 : 0)
+                       << ", force=" << (force_send ? 1 : 0)
+                       << ", is_new_frame=" << (is_new_frame ? 1 : 0);
+    }
+  } else {
+    static int64_t act_construct_miss = 0;
+    if (++act_construct_miss % 200 == 0) {
+      RTC_LOG(LS_INFO) << "[Augur-ACT-Send] No ACT constructed (capture_time invalid): "
+                       << "rtp_ts=" << single_packet->Timestamp()
+                       << ", capture_time_ms="
+                       << (capture_time.IsFinite() ? capture_time.ms() : -1);
+    }
   }
 
   auto first_packet = std::make_unique<RtpPacketToSend>(*single_packet);

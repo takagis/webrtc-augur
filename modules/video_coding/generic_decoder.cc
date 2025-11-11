@@ -29,6 +29,7 @@
 #include "rtc_base/trace_event.h"
 #include "system_wrappers/include/clock.h"
 #include "system_wrappers/include/metrics.h"
+#include "modules/remote_bitrate_estimator/e2e_latency_registry.h"
 
 namespace webrtc {
 
@@ -62,6 +63,16 @@ VCMReceiveCallback* VCMDecodedFrameCallback::UserReceiveCallback() {
   // The callback must always have been set before this happens.
   RTC_DCHECK(_receiveCallback);
   return _receiveCallback;
+}
+
+void VCMDecodedFrameCallback::SetCaptureTimeCallback(CaptureTimeCallback cb) {
+  MutexLock lock(&lock_);
+  capture_time_cb_ = std::move(cb);
+}
+
+void VCMDecodedFrameCallback::SetRenderTimeCallback(RenderTimeCallback cb) {
+  MutexLock lock(&lock_);
+  render_time_cb_ = std::move(cb);
 }
 
 int32_t VCMDecodedFrameCallback::Decoded(VideoFrame& decodedImage) {
@@ -150,8 +161,46 @@ void VCMDecodedFrameCallback::Decoded(VideoFrame& decodedImage,
 
   // Report timing information.
   TimingFrameInfo timing_frame_info;
+  
+  // Augur: Debug capture time calculation
+  int64_t ntp_time_ms = decodedImage.ntp_time_ms();
+  RTC_LOG(LS_INFO) << "[Augur] Decoded frame: rtp_timestamp=" 
+                   << decodedImage.rtp_timestamp()
+                   << ", ntp_time_ms=" << ntp_time_ms
+                   << ", ntp_offset_=" << ntp_offset_
+                   << ", timing.flags=" << static_cast<int>(frame_info->timing.flags)
+                   << ", timing_valid=" << (frame_info->timing.flags != VideoSendTiming::kInvalid);
+  
+  // Calculate capture_time_ms (needed for both E2E reporting and timing_frame_info)
+  int64_t capture_time_ms = 0;
   if (frame_info->timing.flags != VideoSendTiming::kInvalid) {
-    int64_t capture_time_ms = decodedImage.ntp_time_ms() - ntp_offset_;
+    capture_time_ms = decodedImage.ntp_time_ms() - ntp_offset_;
+    RTC_LOG(LS_INFO) << "[Augur] Calculated capture_time_ms=" << capture_time_ms
+                     << " (ntp_time_ms=" << decodedImage.ntp_time_ms() 
+                     << " - ntp_offset_=" << ntp_offset_ << ")";
+    
+    // Augur: report capture_time if callback is installed.
+    {
+      MutexLock lock(&lock_);
+      if (capture_time_cb_ && capture_time_ms > 0) {
+        capture_time_cb_(decodedImage.rtp_timestamp(),
+                         Timestamp::Millis(capture_time_ms));
+      }
+    }
+    // Also report via global registry to decouple wiring if callbacks aren't set.
+    if (capture_time_ms > 0) {
+      RTC_LOG(LS_INFO) << "[Augur] Reporting capture time: rtp_timestamp=" 
+                       << decodedImage.rtp_timestamp() 
+                       << ", capture_time_ms=" << capture_time_ms;
+      E2ELatencyRegistry::Instance().ReportCapture(
+          decodedImage.rtp_timestamp(), Timestamp::Millis(capture_time_ms));
+    } else {
+      RTC_LOG(LS_INFO) << "[Augur] Skipping capture time report: capture_time_ms=" 
+                       << capture_time_ms << " (invalid: ntp_time_ms=" 
+                       << decodedImage.ntp_time_ms() << ", ntp_offset_=" 
+                       << ntp_offset_ << ")";
+    }
+    
     // Convert remote timestamps to local time from ntp timestamps.
     frame_info->timing.encode_start_ms -= ntp_offset_;
     frame_info->timing.encode_finish_ms -= ntp_offset_;
@@ -222,6 +271,19 @@ void VCMDecodedFrameCallback::Decoded(VideoFrame& decodedImage,
   _receiveCallback->FrameToRender(decodedImage, qp, decode_time,
                                   frame_info->content_type,
                                   frame_info->frame_type);
+  // Augur: report render_time if callback is installed (use current time).
+  {
+    MutexLock lock(&lock_);
+    if (render_time_cb_) {
+      render_time_cb_(decodedImage.rtp_timestamp(), now);
+    }
+  }
+  // Also report via global registry.
+  // Report render time (current time when frame is decoded)
+  RTC_LOG(LS_INFO) << "[Augur] Reporting render time: rtp_timestamp=" 
+                   << decodedImage.rtp_timestamp() 
+                   << ", render_time_ms=" << now.ms();
+  E2ELatencyRegistry::Instance().ReportRender(decodedImage.rtp_timestamp(), now);
 }
 
 void VCMDecodedFrameCallback::OnDecoderInfoChanged(

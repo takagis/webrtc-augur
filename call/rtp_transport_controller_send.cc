@@ -598,6 +598,30 @@ void RtpTransportControllerSend::OnTransportFeedback(
     Timestamp receive_time,
     const rtcp::TransportFeedback& feedback) {
   RTC_DCHECK_RUN_ON(&sequence_checker_);
+  
+  // Augur extension: Parse and handle frame feedback extension
+  if (feedback.HasFrameFeedbackExtension()) {
+    uint32_t frame_id = feedback.frame_id();  // RTP timestamp of the frame
+    bool stall_flag = feedback.stall_flag();
+    
+    // Calculate end-to-end delay from feedback packet
+    // The delay can be calculated from the feedback timestamps
+    // For now, we log the frame feedback information
+    // In the future, we can calculate delay from feedback timestamps if needed
+    
+    RTC_LOG(LS_INFO) << "[Augur] Received frame feedback via TCC: "
+                     << "frame_id=" << frame_id << " (RTP timestamp)"
+                     << ", stall_flag=" << stall_flag;
+    
+    // TODO: Handle frame feedback
+    // - Associate frame_id (RTP timestamp) with specific frame
+    // - Calculate end-to-end delay from feedback timestamps if needed
+    // - Update frame state based on stall_flag (when implemented)
+    // - Trigger appropriate actions (e.g., adjust encoding, notify application)
+    // 
+    // Note: stall_flag is currently fixed to 0, will be implemented later
+  }
+  
   feedback_demuxer_.OnTransportFeedback(feedback);
   absl::optional<TransportPacketsFeedback> feedback_msg =
       transport_feedback_adapter_.ProcessTransportFeedback(feedback,

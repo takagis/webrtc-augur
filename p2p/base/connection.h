@@ -54,6 +54,12 @@ namespace cricket {
 // adding other flavors in the future.
 constexpr int kGoogPingVersion = 1;
 
+// Link type for dual-link mechanism
+enum class LinkType {
+  kWiFi,      // WiFi primary link
+  kCellular   // Cellular secondary link
+};
+
 // Forward declaration so that a ConnectionRequest can contain a Connection.
 class Connection;
 
@@ -359,6 +365,13 @@ class RTC_EXPORT Connection : public CandidatePairInterface {
     goog_delta_ack_consumer_ = absl::nullopt;
   }
 
+  // Dual-link mechanism: Link type management
+  void SetLinkType(LinkType type);
+  LinkType GetLinkType() const;
+  
+  // Send custom PING message (for dual-link RTT monitoring)
+  bool SendCustomPing(const uint8_t* data, size_t length);
+
  protected:
   // A ConnectionRequest is a simple STUN ping used to determine writability.
   class ConnectionRequest;
@@ -512,6 +525,9 @@ class RTC_EXPORT Connection : public CandidatePairInterface {
       goog_delta_ack_consumer_;
   absl::AnyInvocable<void(Connection*, const rtc::ReceivedPacket&)>
       received_packet_callback_;
+
+  // Dual-link mechanism: Link type
+  LinkType link_type_ RTC_GUARDED_BY(network_thread_) = LinkType::kWiFi;
 };
 
 // ProxyConnection defers all the interesting work to the port.

@@ -1813,4 +1813,36 @@ int ProxyConnection::GetError() {
   return error_;
 }
 
+// Dual-link mechanism: Link type management
+void Connection::SetLinkType(LinkType type) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  link_type_ = type;
+}
+
+LinkType Connection::GetLinkType() const {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  return link_type_;
+}
+
+bool Connection::SendCustomPing(const uint8_t* data, size_t length) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!data || length == 0) {
+    return false;
+  }
+  
+  // Use Send method with empty PacketOptions
+  rtc::PacketOptions options;
+  int sent = Send(data, length, options);
+  
+  if (sent > 0) {
+    RTC_LOG(LS_VERBOSE) << "[DualLink] Sent custom PING: " << length 
+                        << " bytes via connection ID: " << id();
+    return true;
+  } else {
+    RTC_LOG(LS_WARNING) << "[DualLink] Failed to send custom PING: " 
+                         << length << " bytes, error: " << sent;
+    return false;
+  }
+}
+
 }  // namespace cricket

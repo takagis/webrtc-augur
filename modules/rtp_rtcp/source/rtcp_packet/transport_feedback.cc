@@ -303,6 +303,13 @@ TransportFeedback::TransportFeedback(TransportFeedback&& other)
 
 TransportFeedback::~TransportFeedback() {}
 
+void TransportFeedback::SetFrameFeedbackExtension(uint32_t frame_id,
+                                                  bool stall_flag) {
+  has_extension_ = true;
+  frame_id_ = frame_id;
+  stall_flag_ = stall_flag;
+}
+
 void TransportFeedback::SetBase(uint16_t base_sequence,
                                 Timestamp ref_timestamp) {
   RTC_DCHECK_EQ(num_seq_no_, 0);
@@ -419,6 +426,10 @@ bool TransportFeedback::Parse(const CommonHeader& packet) {
   RTC_DCHECK_EQ(packet.fmt(), kFeedbackMessageType);
   TRACE_EVENT0("webrtc", "TransportFeedback::Parse");
 
+  has_extension_ = false;
+  frame_id_ = 0;
+  stall_flag_ = false;
+
   if (packet.payload_size_bytes() < kMinPayloadSizeBytes) {
     RTC_LOG(LS_WARNING) << "Buffer too small (" << packet.payload_size_bytes()
                         << " bytes) to fit a "
@@ -511,6 +522,17 @@ bool TransportFeedback::Parse(const CommonHeader& packet) {
   }
   size_bytes_ = RtcpPacket::kHeaderLength + index;
   RTC_DCHECK_LE(index, end_index);
+
+  // Try parse optional Augur extension tail: Flags(1B) | FrameId(4B)
+  // Flags bit0 = stall_flag
+  if (end_index >= index + 5) {
+    uint8_t flags = payload[index];
+    stall_flag_ = (flags & 0x01) != 0;
+    frame_id_ = ByteReader<uint32_t>::ReadBigEndian(&payload[index + 1]);
+    has_extension_ = true;
+    index += 5;
+    size_bytes_ = RtcpPacket::kHeaderLength + index;
+  }
   return true;
 }
 
@@ -587,9 +609,11 @@ bool TransportFeedback::IsConsistent() const {
                       << ". Saved: " << ToLogString(last_timestamp_);
     return false;
   }
-  if (size_bytes_ != packet_size) {
+  // Account for optional extension tail if present.
+  size_t packet_size_with_ext = packet_size + (has_extension_ ? 5 : 0);
+  if (size_bytes_ != packet_size_with_ext) {
     RTC_LOG(LS_ERROR) << "Rtcp packet size mismatch. Calculated: "
-                      << packet_size << ". Saved: " << size_bytes_;
+                      << packet_size_with_ext << ". Saved: " << size_bytes_;
     return false;
   }
   return true;
@@ -597,11 +621,12 @@ bool TransportFeedback::IsConsistent() const {
 
 size_t TransportFeedback::BlockLength() const {
   // Round size_bytes_ up to multiple of 32bits.
-  return (size_bytes_ + 3) & (~static_cast<size_t>(3));
+  size_t sz = size_bytes_ + (has_extension_ ? 5 : 0);
+  return (sz + 3) & (~static_cast<size_t>(3));
 }
 
 size_t TransportFeedback::PaddingLength() const {
-  return BlockLength() - size_bytes_;
+  return BlockLength() - (size_bytes_ + (has_extension_ ? 5 : 0));
 }
 
 // Serialize packet.
@@ -655,6 +680,14 @@ bool TransportFeedback::Create(uint8_t* packet,
         *position += 2;
       }
     }
+  }
+
+  // Serialize optional extension tail.
+  if (has_extension_) {
+    uint8_t flags = stall_flag_ ? 0x01 : 0x00;
+    packet[(*position)++] = flags;
+    ByteWriter<uint32_t>::WriteBigEndian(&packet[*position], frame_id_);
+    *position += 4;
   }
 
   if (padding_length > 0) {

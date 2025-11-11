@@ -48,6 +48,7 @@
 #include "p2p/base/active_ice_controller_factory_interface.h"
 #include "p2p/base/candidate_pair_interface.h"
 #include "p2p/base/connection.h"
+#include "p2p/base/dual_link_state_manager.h"
 #include "p2p/base/ice_agent_interface.h"
 #include "p2p/base/ice_controller_factory_interface.h"
 #include "p2p/base/ice_controller_interface.h"
@@ -234,6 +235,33 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
   const std::vector<RemoteCandidate>& remote_candidates() const {
     RTC_DCHECK_RUN_ON(network_thread_);
     return remote_candidates_;
+  }
+
+  // Dual-link mechanism
+  void EnableDualLink(bool enable);
+  bool IsDualLinkEnabled() const {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    return dual_link_enabled_;
+  }
+  DualLinkStateManager* dual_link_manager() {
+    RTC_DCHECK_RUN_ON(network_thread_);
+    return dual_link_manager_.get();
+  }
+  
+  // Get dual-link status for testing
+  bool HasDualLinkConnections() const;
+  
+  // Handle custom PING messages (for dual-link RTT monitoring)
+  void HandleCustomPingMessage(const uint8_t* data,
+                                size_t length,
+                                Connection* connection);
+  
+  // Check if it's a PING message (fast identification)
+  bool IsPingMessage(const uint8_t* data, size_t length) const;
+  
+  // Get network thread (for task scheduling)
+  rtc::Thread* network_thread() const {
+    return network_thread_;
   }
 
   std::string ToString() const {
@@ -427,6 +455,11 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
 
   Connection* selected_connection_ RTC_GUARDED_BY(network_thread_) = nullptr;
   std::vector<Connection*> connections_ RTC_GUARDED_BY(network_thread_);
+
+  // Dual-link mechanism
+  std::unique_ptr<DualLinkStateManager> dual_link_manager_
+      RTC_GUARDED_BY(network_thread_);
+  bool dual_link_enabled_ RTC_GUARDED_BY(network_thread_) = false;
 
   std::vector<RemoteCandidate> remote_candidates_
       RTC_GUARDED_BY(network_thread_);

@@ -122,6 +122,9 @@ std::vector<webrtc::RtpExtension> FilterRtpExtensions(
     }
   }
 
+  // Note: When filter_redundant_extensions is false (receive path), we do not
+  // perform additional retention beyond supported() filtering.
+
   // Sort by name, ascending (prioritise encryption), so that we don't reset
   // extensions if they were specified in a different order (also allows us
   // to use std::unique below).

@@ -386,6 +386,20 @@ rtc_library("connection_info") {
   absl_deps = [ "//third_party/abseil-cpp/absl/types:optional" ]
 }
 
+rtc_library("dual_link_state_manager") {
+  sources = [
+    "base/dual_link_state_manager.cc",
+    "base/dual_link_state_manager.h",
+  ]
+  deps = [
+    ":connection",
+    "../api:sequence_checker",
+    "../rtc_base:checks",
+    "../rtc_base:logging",
+    "../rtc_base/system:rtc_export",
+  ]
+}
+
 rtc_library("default_ice_transport_factory") {
   sources = [
     "base/default_ice_transport_factory.cc",
@@ -561,6 +575,7 @@ rtc_library("p2p_transport_channel") {
     ":candidate_pair_interface",
     ":connection",
     ":connection_info",
+    ":dual_link_state_manager",
     ":ice_agent_interface",
     ":ice_controller_factory_interface",
     ":ice_controller_interface",

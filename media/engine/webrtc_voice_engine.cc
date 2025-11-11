@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -92,6 +93,72 @@ namespace {
 using ::webrtc::ParseRtpSsrc;
 
 constexpr size_t kMaxUnsignaledRecvStreams = 4;
+
+// Ensure abs-send-time and transport-wide-cc-02 extensions are enabled
+// for TCC (Transport Congestion Control) support.
+void EnsureRequiredRtpExtensions(std::vector<webrtc::RtpExtension>* extensions) {
+  if (!extensions) {
+    return;
+  }
+
+  // Check if abs-send-time is already present
+  bool has_abs_send_time = false;
+  bool has_transport_cc = false;
+  std::set<int> used_ids;
+
+  for (const auto& ext : *extensions) {
+    used_ids.insert(ext.id);
+    if (ext.uri == webrtc::RtpExtension::kAbsSendTimeUri) {
+      has_abs_send_time = true;
+    } else if (ext.uri == webrtc::RtpExtension::kTransportSequenceNumberV2Uri ||
+               ext.uri == webrtc::RtpExtension::kTransportSequenceNumberUri) {
+      has_transport_cc = true;
+    }
+  }
+
+  // Find an unused ID in the one-byte header extension range (1-14)
+  auto find_unused_id = [&used_ids]() -> int {
+    for (int id = 1; id <= webrtc::RtpExtension::kOneByteHeaderExtensionMaxId;
+         ++id) {
+      if (used_ids.find(id) == used_ids.end()) {
+        return id;
+      }
+    }
+    return 0;  // No available ID
+  };
+
+  // Add abs-send-time if missing
+  if (!has_abs_send_time) {
+    int id = find_unused_id();
+    if (id > 0) {
+      extensions->push_back(
+          webrtc::RtpExtension(webrtc::RtpExtension::kAbsSendTimeUri, id));
+      used_ids.insert(id);
+      RTC_LOG(LS_INFO) << "[Augur] Auto-enabled abs-send-time extension with ID "
+                       << id;
+    } else {
+      RTC_LOG(LS_WARNING)
+          << "[Augur] Failed to auto-enable abs-send-time: no available ID";
+    }
+  }
+
+  // Add transport-wide-cc-02 if missing (prefer V2)
+  if (!has_transport_cc) {
+    int id = find_unused_id();
+    if (id > 0) {
+      extensions->push_back(webrtc::RtpExtension(
+          webrtc::RtpExtension::kTransportSequenceNumberV2Uri, id));
+      used_ids.insert(id);
+      RTC_LOG(LS_INFO)
+          << "[Augur] Auto-enabled transport-wide-cc-02 extension with ID "
+          << id;
+    } else {
+      RTC_LOG(LS_WARNING)
+          << "[Augur] Failed to auto-enable transport-wide-cc-02: no "
+             "available ID";
+    }
+  }
+}
 
 constexpr int kNackRtpHistoryMs = 5000;
 
@@ -860,8 +927,11 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
 
   void SetRtpExtensions(const std::vector<webrtc::RtpExtension>& extensions) {
     RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-    config_.rtp.extensions = extensions;
-    rtp_parameters_.header_extensions = extensions;
+    // Ensure abs-send-time and transport-wide-cc-02 extensions are enabled
+    std::vector<webrtc::RtpExtension> extended_extensions = extensions;
+    EnsureRequiredRtpExtensions(&extended_extensions);
+    config_.rtp.extensions = extended_extensions;
+    rtp_parameters_.header_extensions = extended_extensions;
     ReconfigureAudioSendStream(nullptr);
   }
 

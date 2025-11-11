@@ -29,6 +29,8 @@
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "rtc_base/numerics/sequence_number_unwrapper.h"
 #include "rtc_base/synchronization/mutex.h"
+#include <map>
+#include <vector>
 
 namespace webrtc {
 
@@ -106,6 +108,65 @@ class RemoteEstimatorProxy {
   uint32_t previous_abs_send_time_ RTC_GUARDED_BY(&lock_);
   Timestamp abs_send_timestamp_ RTC_GUARDED_BY(&lock_);
   Timestamp last_arrival_time_with_abs_send_time_ RTC_GUARDED_BY(&lock_);
+
+  // Augur ACT/SDP verification and stats
+  int64_t total_packets_ RTC_GUARDED_BY(&lock_) = 0;
+  int64_t packets_with_act_ RTC_GUARDED_BY(&lock_) = 0;
+  int64_t last_act_stats_log_ms_ RTC_GUARDED_BY(&lock_) = 0;
+  bool act_observed_ RTC_GUARDED_BY(&lock_) = false;
+
+  // Augur extension: Frame-level feedback tracking
+  // Track packet information for frame grouping and delay calculation
+  struct PacketInfo {
+    int64_t sequence_number = 0;
+    Timestamp arrival_time = Timestamp::Zero();
+    Timestamp send_time = Timestamp::Zero();  // From abs-send-time if available
+    bool has_send_time = false;
+    uint32_t rtp_timestamp = 0;  // RTP timestamp for frame grouping
+    bool marker = false;  // RTP marker bit (indicates end of frame)
+  };
+  
+  // Map: sequence_number -> PacketInfo
+  // Used to track packet information for frame grouping and delay calculation
+  std::map<int64_t, PacketInfo> packet_info_map_ RTC_GUARDED_BY(&lock_);
+  
+  // Augur extension: End-to-end delay tracking
+  // Map: rtp_timestamp -> capture_time (from sender)
+  // This is populated when we receive RTP packets with capture time information
+  std::map<uint32_t, Timestamp> frame_capture_times_ RTC_GUARDED_BY(&lock_);
+  
+  // Map: rtp_timestamp -> render_time (at receiver)
+  // This is populated when frames are rendered
+  std::map<uint32_t, Timestamp> frame_render_times_ RTC_GUARDED_BY(&lock_);
+  
+  // Public API to set frame capture time (called from sender side)
+  // This should be called when encoding a frame, with the RTP timestamp
+  void SetFrameCaptureTime(uint32_t rtp_timestamp, Timestamp capture_time);
+  
+  // Public API to set frame render time (called from receiver side)
+  // This should be called when rendering a frame, with the RTP timestamp
+  void SetFrameRenderTime(uint32_t rtp_timestamp, Timestamp render_time);
+  
+  // Helper function to group packets by frame (using RTP timestamp)
+  // Returns a map: frame_id (RTP timestamp) -> list of packets in that frame
+  std::map<uint32_t, std::vector<PacketInfo>> GroupPacketsByFrame(
+      const std::vector<PacketInfo>& packets)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(&lock_);
+  
+  // Helper function to calculate network transmission delay for a frame
+  // NOTE: This is NOT true end-to-end delay!
+  // True E2E delay = capture_time + encode_time + network_delay + decode_time + render_time
+  // Current: network_delay = arrival_time - send_time
+  // Returns delay in milliseconds, or -1 if cannot calculate
+  // See 端到端延迟计算说明.md for details on true end-to-end delay calculation
+  int64_t CalculateFrameDelay(const std::vector<PacketInfo>& frame_packets)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(&lock_);
+  
+  // Helper function to calculate true end-to-end delay for a frame
+  // Returns delay in milliseconds, or -1 if cannot calculate
+  // True E2E delay = render_time - capture_time
+  int64_t CalculateEndToEndDelay(uint32_t rtp_timestamp)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(&lock_);
 };
 
 }  // namespace webrtc

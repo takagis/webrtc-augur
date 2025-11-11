@@ -75,6 +75,76 @@ namespace {
 using ::webrtc::ParseRtpPayloadType;
 using ::webrtc::ParseRtpSsrc;
 
+// Ensure required RTP header extensions are enabled:
+// - abs-send-time / transport-wide-cc-02 for TCC (Transport Congestion Control)
+// - absolute-capture-time for precise end-to-end (capture-to-render) latency
+void EnsureRequiredRtpExtensions(std::vector<webrtc::RtpExtension>* extensions) {
+  if (!extensions) {
+    return;
+  }
+
+  // Check if abs-send-time is already present
+  bool has_abs_send_time = false;
+  bool has_transport_cc = false;
+  std::set<int> used_ids;
+
+  for (const auto& ext : *extensions) {
+    used_ids.insert(ext.id);
+    if (ext.uri == webrtc::RtpExtension::kAbsSendTimeUri) {
+      has_abs_send_time = true;
+    } else if (ext.uri == webrtc::RtpExtension::kTransportSequenceNumberV2Uri ||
+               ext.uri == webrtc::RtpExtension::kTransportSequenceNumberUri) {
+      has_transport_cc = true;
+    }
+  }
+
+  // Find an unused ID in the one-byte header extension range (1-14)
+  auto find_unused_id = [&used_ids]() -> int {
+    for (int id = 1; id <= webrtc::RtpExtension::kOneByteHeaderExtensionMaxId;
+         ++id) {
+      if (used_ids.find(id) == used_ids.end()) {
+        return id;
+      }
+    }
+    return 0;  // No available ID
+  };
+
+  // Add abs-send-time if missing
+  if (!has_abs_send_time) {
+    int id = find_unused_id();
+    if (id > 0) {
+      extensions->push_back(
+          webrtc::RtpExtension(webrtc::RtpExtension::kAbsSendTimeUri, id));
+      used_ids.insert(id);
+      RTC_LOG(LS_INFO) << "[Augur] Auto-enabled abs-send-time extension with ID "
+                       << id;
+    } else {
+      RTC_LOG(LS_WARNING)
+          << "[Augur] Failed to auto-enable abs-send-time: no available ID";
+    }
+  }
+
+  // Add transport-wide-cc-02 if missing (prefer V2)
+  if (!has_transport_cc) {
+    int id = find_unused_id();
+    if (id > 0) {
+      extensions->push_back(webrtc::RtpExtension(
+          webrtc::RtpExtension::kTransportSequenceNumberV2Uri, id));
+      used_ids.insert(id);
+      RTC_LOG(LS_INFO)
+          << "[Augur] Auto-enabled transport-wide-cc-02 extension with ID "
+          << id;
+    } else {
+      RTC_LOG(LS_WARNING)
+          << "[Augur] Failed to auto-enable transport-wide-cc-02: no "
+             "available ID";
+    }
+  }
+
+  // Note: absolute-capture-time is already included in GetRtpHeaderExtensions()
+  // via SDP negotiation, so we don't auto-add it here to avoid conflicts.
+}
+
 constexpr int64_t kUnsignaledSsrcCooldownMs = rtc::kNumMillisecsPerSec / 2;
 
 // TODO(bugs.webrtc.org/13166): Remove AV1X when backwards compatibility is not
@@ -827,7 +897,9 @@ WebRtcVideoEngine::GetRtpHeaderExtensions() const {
     result.emplace_back(uri, id++, webrtc::RtpTransceiverDirection::kSendRecv);
   }
   for (const auto& uri : {webrtc::RtpExtension::kAbsoluteCaptureTimeUri}) {
-    result.emplace_back(uri, id, webrtc::RtpTransceiverDirection::kStopped);
+    // Step 2: enable ACT receive only (do not send yet)
+    // Use a unique ID; increment after use to avoid duplicate IDs.
+    result.emplace_back(uri, id++, webrtc::RtpTransceiverDirection::kRecvOnly);
   }
   result.emplace_back(webrtc::RtpExtension::kGenericFrameDescriptorUri00, id,
                       IsEnabled(trials_, "WebRTC-GenericDescriptorAdvertised")
@@ -1103,6 +1175,8 @@ bool WebRtcVideoSendChannel::GetChangedSenderParameters(
   std::vector<webrtc::RtpExtension> filtered_extensions = FilterRtpExtensions(
       params.extensions, webrtc::RtpExtension::IsSupportedForVideo, true,
       call_->trials());
+  // Ensure abs-send-time and transport-wide-cc-02 extensions are enabled
+  EnsureRequiredRtpExtensions(&filtered_extensions);
   if (send_rtp_extensions_ != filtered_extensions) {
     changed_params->rtp_header_extensions =
         absl::optional<std::vector<webrtc::RtpExtension>>(filtered_extensions);
@@ -1923,8 +1997,12 @@ void WebRtcVideoSendChannel::WebRtcVideoSendStream::SetSenderParameters(
     recreate_stream = true;
   }
   if (params.rtp_header_extensions) {
-    parameters_.config.rtp.extensions = *params.rtp_header_extensions;
-    rtp_parameters_.header_extensions = *params.rtp_header_extensions;
+    // Ensure abs-send-time and transport-wide-cc-02 extensions are enabled
+    std::vector<webrtc::RtpExtension> extended_extensions =
+        *params.rtp_header_extensions;
+    EnsureRequiredRtpExtensions(&extended_extensions);
+    parameters_.config.rtp.extensions = extended_extensions;
+    rtp_parameters_.header_extensions = extended_extensions;
     recreate_stream = true;
   }
   if (params.mid) {

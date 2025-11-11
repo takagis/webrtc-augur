@@ -31,6 +31,7 @@
 #include "p2p/base/basic_ice_controller.h"
 #include "p2p/base/connection.h"
 #include "p2p/base/connection_info.h"
+#include "p2p/base/dual_link_state_manager.h"
 #include "p2p/base/port.h"
 #include "p2p/base/wrapping_active_ice_controller.h"
 #include "rtc_base/checks.h"
@@ -160,6 +161,8 @@ P2PTransportChannel::P2PTransportChannel(
       network_thread_(rtc::Thread::Current()),
       incoming_only_(false),
       error_(0),
+      dual_link_manager_(nullptr),
+      dual_link_enabled_(false),
       remote_ice_mode_(ICEMODE_FULL),
       ice_role_(ICEROLE_UNKNOWN),
       ice_tiebreaker_(0),
@@ -255,6 +258,19 @@ void P2PTransportChannel::AddAllocatorSession(
 
 void P2PTransportChannel::AddConnection(Connection* connection) {
   RTC_DCHECK_RUN_ON(network_thread_);
+  
+  // Debug: Log every connection addition
+  RTC_LOG(LS_INFO) << "[DualLink-Check] AddConnection: ID=" << connection->id()
+                   << ", dual_link_enabled=" << dual_link_enabled_
+                   << ", has_manager=" << (dual_link_manager_ != nullptr);
+  
+  // 临时测试：自动启用双链路（如果还未启用）
+  // TODO: 生产环境应该通过接口显式启用，这里仅用于测试
+  if (!dual_link_enabled_ && connections_.size() == 0) {
+    RTC_LOG(LS_WARNING) << "[DualLink] Auto-enabling dual-link for testing (first connection)";
+    EnableDualLink(true);
+  }
+  
   connection->set_receiving_timeout(config_.receiving_timeout);
   connection->set_unwritable_timeout(config_.ice_unwritable_timeout);
   connection->set_unwritable_min_checks(config_.ice_unwritable_min_checks);
@@ -287,6 +303,73 @@ void P2PTransportChannel::AddConnection(Connection* connection) {
 
   connections_.push_back(connection);
   ice_controller_->OnConnectionAdded(connection);
+
+  // Dual-link mechanism: Identify network type and set link type
+  // Debug: Always log connection creation for troubleshooting
+  const rtc::Network* network = connection->network();
+  if (network) {
+    RTC_LOG(LS_INFO) << "[DualLink-Debug] Connection added, network type: " 
+                     << rtc::AdapterTypeToString(network->type())
+                     << ", dual_link_enabled=" << dual_link_enabled_
+                     << ", has_manager=" << (dual_link_manager_ != nullptr);
+  }
+  
+  if (dual_link_enabled_ && dual_link_manager_) {
+    if (network) {
+      rtc::AdapterType adapter_type = network->type();
+      RTC_LOG(LS_INFO) << "[DualLink] Connection created, network type: " 
+                       << rtc::AdapterTypeToString(adapter_type)
+                       << ", connection ID: " << connection->id();
+      
+      if (adapter_type == rtc::ADAPTER_TYPE_WIFI) {
+        connection->SetLinkType(LinkType::kWiFi);
+        dual_link_manager_->SetWiFiConnection(connection);
+        RTC_LOG(LS_INFO) << "[DualLink] Identified WiFi connection: " 
+                         << connection->ToString()
+                         << ", ID: " << connection->id();
+          } else if (adapter_type == rtc::ADAPTER_TYPE_CELLULAR ||
+                     adapter_type == rtc::ADAPTER_TYPE_CELLULAR_2G ||
+                     adapter_type == rtc::ADAPTER_TYPE_CELLULAR_3G ||
+                     adapter_type == rtc::ADAPTER_TYPE_CELLULAR_4G ||
+                     adapter_type == rtc::ADAPTER_TYPE_CELLULAR_5G) {
+            connection->SetLinkType(LinkType::kCellular);
+            // Only set cellular connection if it's writable
+            // This ensures we only use connections that can actually send data
+            if (connection->writable()) {
+              dual_link_manager_->SetCellularConnection(connection);
+              RTC_LOG(LS_INFO) << "[DualLink] Identified Cellular connection (writable): " 
+                               << connection->ToString()
+                               << ", ID: " << connection->id();
+            // Start PING if not already started
+            if (!dual_link_manager_->IsPeriodicPingEnabled()) {
+              RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Cellular connection writable on add, starting periodic PING";
+              dual_link_manager_->StartPeriodicPing();
+            }
+            // Fire an immediate PING to surface logs
+            dual_link_manager_->SendPing(LinkType::kCellular);
+            } else {
+              RTC_LOG(LS_INFO) << "[DualLink] Cellular connection not writable, skipping: " 
+                               << connection->ToString()
+                               << ", ID: " << connection->id()
+                               << ", writable=" << connection->writable();
+            }
+          } else {
+            RTC_LOG(LS_INFO) << "[DualLink] Unknown network type, not setting link type";
+          }
+        } else {
+          RTC_LOG(LS_WARNING) << "[DualLink] Connection has no network information";
+        }
+        
+        // Check if we should start periodic PING now that we have cellular connection
+        // Note: PING is only for cellular link monitoring
+        if (dual_link_enabled_ && dual_link_manager_) {
+          bool has_cellular = dual_link_manager_->HasCellularConnection();
+          if (has_cellular && !dual_link_manager_->IsPeriodicPingEnabled()) {
+            RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Cellular connection added, starting periodic PING now";
+            dual_link_manager_->StartPeriodicPing();
+          }
+        }
+      }
 }
 
 void P2PTransportChannel::ForgetLearnedStateForConnections(
@@ -1746,6 +1829,14 @@ bool P2PTransportChannel::PruneConnections(
     return false;
   }
   for (const Connection* conn : connections) {
+    // 如果启用了双链路且这是蜂窝链路，则强制不修剪
+    if (dual_link_enabled_ && dual_link_manager_) {
+      if (conn && conn->GetLinkType() == LinkType::kCellular) {
+        RTC_LOG(LS_INFO) << "[DualLink] Skip pruning for Cellular connection: "
+                         << conn->ToString();
+        continue;
+      }
+    }
     FromIceController(conn)->Prune();
   }
   return true;
@@ -2069,6 +2160,52 @@ bool P2PTransportChannel::GetUseCandidateAttr(Connection* conn) const {
 void P2PTransportChannel::OnConnectionStateChange(Connection* connection) {
   RTC_DCHECK_RUN_ON(network_thread_);
 
+  // Check if dual-link connection is pruned
+  // Note: We don't clear the connection here because we prevent pruning in PruneConnections()
+  // Instead, HasCellularConnection() and SendPing() will check pruned status
+  if (dual_link_enabled_ && dual_link_manager_) {
+    if (connection->pruned()) {
+      // Check if this is our cellular connection
+      if (dual_link_manager_->GetCellularConnectionId() == connection->id()) {
+        RTC_LOG(LS_WARNING) << "[DualLink] Cellular connection pruned (but kept for monitoring), ID=" 
+                           << connection->id();
+        // Don't clear connection - we prevent pruning, so it should still be usable
+        // The periodic PING will stop automatically when HasCellularConnection() returns false
+      }
+      // Check if this is our WiFi connection
+      if (dual_link_manager_->GetWiFiConnectionId() == connection->id()) {
+        RTC_LOG(LS_INFO) << "[DualLink] WiFi connection pruned, ID=" << connection->id();
+        // WiFi connection can be cleared if pruned (we don't use it for PING)
+        dual_link_manager_->ClearConnection(connection);
+      }
+    } else {
+      // Connection is not pruned - check if we need to set or update cellular connection
+      if (connection->GetLinkType() == LinkType::kCellular) {
+        // If this is a cellular connection and it's writable, set it
+        if (connection->writable()) {
+          // Only set if we don't have a cellular connection, or if this one is better
+          uint32_t current_cellular_id = dual_link_manager_->GetCellularConnectionId();
+          if (current_cellular_id == 0 || current_cellular_id == connection->id()) {
+            // Only update if it's a different connection or we don't have one
+            if (current_cellular_id != connection->id()) {
+              dual_link_manager_->SetCellularConnection(connection);
+              RTC_LOG(LS_INFO) << "[DualLink] Cellular connection became writable, setting: ID=" 
+                               << connection->id();
+            }
+            // Start PING if not already started (don't restart if already running)
+            if (!dual_link_manager_->IsPeriodicPingEnabled() && 
+                dual_link_manager_->HasCellularConnection()) {
+              RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Cellular connection writable, starting periodic PING";
+              dual_link_manager_->StartPeriodicPing();
+            }
+            // Don't send immediate PING here - let the periodic task handle it
+            // This prevents duplicate PINGs and ensures consistent timing
+          }
+        }
+      }
+    }
+  }
+
   // May stop the allocator session when at least one connection becomes
   // strongly connected after starting to get ports and the local candidate of
   // the connection is at the latest generation. It is not enough to check
@@ -2096,6 +2233,12 @@ void P2PTransportChannel::OnConnectionDestroyed(Connection* connection) {
 
   // Note: the previous selected_connection_ may be destroyed by now, so don't
   // use it.
+
+  // Clear connection from dual-link manager before removing
+  // This prevents use-after-free when periodic PING tries to use the connection
+  if (dual_link_enabled_ && dual_link_manager_) {
+    dual_link_manager_->ClearConnection(connection);
+  }
 
   // Remove this connection from the list.
   RemoveConnection(connection);
@@ -2202,6 +2345,23 @@ void P2PTransportChannel::OnReadPacket(Connection* connection,
     // Do not deliver, if packet doesn't belong to the correct transport
     // channel.
     RTC_DCHECK_NOTREACHED();
+    return;
+  }
+
+  // Dual-link mechanism: Check for PING messages first (fast path)
+  const uint8_t* data = packet.payload().data();
+  size_t length = packet.payload().size();
+  if (IsPingMessage(data, length)) {
+    RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Received PING message: length=" << length
+                     << ", connection_id=" << connection->id()
+                     << ", dual_link_enabled=" << dual_link_enabled_
+                     << ", has_manager=" << (dual_link_manager_ != nullptr);
+    if (dual_link_enabled_ && dual_link_manager_) {
+      HandleCustomPingMessage(data, length, connection);
+    } else {
+      RTC_LOG(LS_VERBOSE) << "[DualLink-PING] PING message received but dual-link not enabled or no manager";
+    }
+    // PING message handled, do not proceed to normal packet processing
     return;
   }
 
@@ -2319,4 +2479,181 @@ void P2PTransportChannel::GoogDeltaAckReceived(
   }
 }
 
+// Dual-link mechanism
+void P2PTransportChannel::EnableDualLink(bool enable) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  // Always log this call for debugging
+  RTC_LOG(LS_INFO) << "[DualLink] EnableDualLink called with enable=" << enable
+                   << ", current state: enabled=" << dual_link_enabled_
+                   << ", has_manager=" << (dual_link_manager_ != nullptr);
+  
+  dual_link_enabled_ = enable;
+  
+  if (enable) {
+    if (!dual_link_manager_) {
+      dual_link_manager_ = std::make_unique<DualLinkStateManager>(this);
+      RTC_LOG(LS_INFO) << "[DualLink] Dual-link mechanism enabled";
+      
+      // Process existing connections
+      int wifi_count = 0;
+      int cellular_count = 0;
+      for (Connection* conn : connections_) {
+        const rtc::Network* network = conn->network();
+        if (network) {
+          rtc::AdapterType adapter_type = network->type();
+          if (adapter_type == rtc::ADAPTER_TYPE_WIFI) {
+            conn->SetLinkType(LinkType::kWiFi);
+            dual_link_manager_->SetWiFiConnection(conn);
+            wifi_count++;
+            RTC_LOG(LS_INFO) << "[DualLink] Retroactively identified WiFi connection: " 
+                             << conn->ToString()
+                             << ", ID: " << conn->id();
+              } else if (adapter_type == rtc::ADAPTER_TYPE_CELLULAR ||
+                         adapter_type == rtc::ADAPTER_TYPE_CELLULAR_2G ||
+                         adapter_type == rtc::ADAPTER_TYPE_CELLULAR_3G ||
+                         adapter_type == rtc::ADAPTER_TYPE_CELLULAR_4G ||
+                         adapter_type == rtc::ADAPTER_TYPE_CELLULAR_5G) {
+                conn->SetLinkType(LinkType::kCellular);
+                // Only set cellular connection if it's writable
+                if (conn->writable()) {
+                  dual_link_manager_->SetCellularConnection(conn);
+                  cellular_count++;
+                  RTC_LOG(LS_INFO) << "[DualLink] Retroactively identified Cellular connection (writable): " 
+                                   << conn->ToString()
+                                   << ", ID: " << conn->id();
+                } else {
+                  RTC_LOG(LS_INFO) << "[DualLink] Retroactively found Cellular connection (not writable), skipping: " 
+                                   << conn->ToString()
+                                   << ", ID: " << conn->id();
+                }
+              }
+        }
+      }
+      RTC_LOG(LS_INFO) << "[DualLink] Summary: WiFi=" << wifi_count 
+                       << ", Cellular=" << cellular_count
+                       << ", Total=" << connections_.size();
+      
+      // Start periodic PING if we have cellular connection (PING is only for cellular link)
+      if (cellular_count > 0) {
+        RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Cellular connection available, starting periodic PING";
+        dual_link_manager_->StartPeriodicPing();
+      } else {
+        RTC_LOG(LS_VERBOSE) << "[DualLink-PING] No cellular connection available, not starting periodic PING";
+      }
+    }
+  } else {
+    if (dual_link_manager_) {
+      // Stop periodic PING before destroying manager
+      dual_link_manager_->StopPeriodicPing();
+      dual_link_manager_.reset();
+      RTC_LOG(LS_INFO) << "[DualLink] Dual-link mechanism disabled";
+    }
+  }
+}
+
+bool P2PTransportChannel::HasDualLinkConnections() const {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!dual_link_enabled_ || !dual_link_manager_) {
+    return false;
+  }
+  return dual_link_manager_->HasWiFiConnection() && 
+         dual_link_manager_->HasCellularConnection();
+}
+
+bool P2PTransportChannel::IsPingMessage(const uint8_t* data, size_t length) const {
+  return DualLinkStateManager::IsPingMessage(data, length);
+}
+
+void P2PTransportChannel::HandleCustomPingMessage(const uint8_t* data,
+                                                    size_t length,
+                                                    Connection* connection) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+  if (!dual_link_manager_ || !connection) {
+    return;
+  }
+  
+  // Parse PING message
+  LinkType link_type;
+  uint32_t sequence;
+  int64_t sent_timestamp_us;
+  
+  // Log received PING packet content (hex dump) for debugging
+  if (length >= DualLinkStateManager::kPingMessageSize) {
+    std::string hex_dump;
+    for (size_t i = 0; i < length && i < 8; ++i) {
+      char buf[4];
+      snprintf(buf, sizeof(buf), "%02X ", data[i]);
+      hex_dump += buf;
+    }
+    RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Received PING packet (hex): " << hex_dump
+                     << " | length=" << length;
+  }
+  
+  if (!DualLinkStateManager::ParsePingMessage(data, length, &link_type, 
+                                                &sequence, &sent_timestamp_us)) {
+    RTC_LOG(LS_WARNING) << "[DualLink] Failed to parse PING message";
+    return;
+  }
+  
+  // Log parsed PING message details
+  RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Parsed PING: link_type=" 
+                   << (link_type == LinkType::kCellular ? "Cellular" : "WiFi")
+                   << ", sequence=" << sequence
+                   << ", sent_timestamp_us=" << sent_timestamp_us
+                   << ", packet_size=" << length;
+  
+  // Check if this is a response to our PING (we have it in pending_pings_)
+  // or a new PING request from the other side
+  DualLinkStateManager* manager = dual_link_manager_.get();
+  
+  // Check if this is a response (sequence exists in our pending list)
+  if (manager->IsPendingPing(sequence)) {
+    // This is a response to our PING
+    // Note: We don't use sent_timestamp_us from the message because it's a relative timestamp
+    // that was incorrectly converted by ParsePingMessage using receiver's time base.
+    // Instead, OnPingResponse will calculate RTT using the actual send_time_us stored in pending_pings_
+    manager->OnPingResponse(link_type, sequence, 0);  // rtt_us is ignored, will be recalculated
+    // RTT logging is done in OnPingResponse
+  } else {
+    // This is a PING request from the other side, send response
+    RTC_LOG(LS_VERBOSE) << "[DualLink] Received PING request: link_type=" 
+                        << (link_type == LinkType::kCellular ? "Cellular" : "WiFi")
+                        << ", sequence=" << sequence;
+    
+    // Create PING response (keep original LinkType and relative timestamp)
+    // Request format: Magic(1) + LinkType(1) + Sequence(2) + Timestamp(4)
+    if (length < 8) {
+      RTC_LOG(LS_WARNING) << "[DualLink] Invalid PING request length";
+      return;
+    }
+    
+    // Create response by copying request data (same format)
+    // This preserves the original relative timestamp and LinkType
+    // Response has the same format as request, so we can just copy it
+    std::vector<uint8_t> response(data, data + length);
+    
+    // Send response through best available connection
+    // For single WiFi device, use the connection that received the request
+    // For dual-link device, use the best connection (usually WiFi)
+    Connection* response_connection = connection;
+    if (selected_connection_ && selected_connection_ != connection) {
+      // Prefer selected connection if available
+      response_connection = selected_connection_;
+    }
+    
+    if (response_connection) {
+      bool sent = response_connection->SendCustomPing(response.data(), response.size());
+      if (sent) {
+        RTC_LOG(LS_VERBOSE) << "[DualLink] Sent PING response: link_type=" 
+                            << (link_type == LinkType::kCellular ? "Cellular" : "WiFi")
+                            << ", sequence=" << sequence
+                            << ", via connection_id=" << response_connection->id();
+      } else {
+        RTC_LOG(LS_WARNING) << "[DualLink] Failed to send PING response";
+      }
+    }
+  }
+}
+
 }  // namespace cricket
+

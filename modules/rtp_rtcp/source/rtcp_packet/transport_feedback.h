@@ -104,6 +104,17 @@ class TransportFeedback : public Rtpfb {
               size_t max_length,
               PacketReadyCallback callback) const override;
 
+  // ===== Augur extension (optional) =====
+  // 扩展字段：用于在 RTCP ACK 中反馈单帧卡顿与帧唯一ID
+  // - stall_flag_: 单帧卡顿标记（1 bit，按字节对齐存储）
+  // - frame_id_: 帧唯一标识（32-bit）
+  // 该扩展以可选尾部字段形式序列化：Flags(1B) | FrameId(4B)
+  // 仅当 has_extension_ 为 true 时才会序列化。
+  void SetFrameFeedbackExtension(uint32_t frame_id, bool stall_flag);
+  bool HasFrameFeedbackExtension() const { return has_extension_; }
+  uint32_t frame_id() const { return frame_id_; }
+  bool stall_flag() const { return stall_flag_; }
+
  private:
   // Size in bytes of a delta time in rtcp packet.
   // Valid values are 0 (packet wasn't received), 1 or 2.
@@ -178,6 +189,11 @@ class TransportFeedback : public Rtpfb {
   std::vector<uint16_t> encoded_chunks_;
   LastChunk last_chunk_;
   size_t size_bytes_;
+
+  // Augur optional extension
+  bool has_extension_ = false;
+  uint32_t frame_id_ = 0;
+  bool stall_flag_ = false;
 };
 
 }  // namespace rtcp
