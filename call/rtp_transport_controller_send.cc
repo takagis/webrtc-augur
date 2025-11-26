@@ -25,11 +25,18 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "call/rtp_video_sender.h"
-#include "logging/rtc_event_log/events/rtc_event_remote_estimate.h"
-#include "logging/rtc_event_log/events/rtc_event_route_change.h"
+#include "modules/congestion_controller/rtp/transport_feedback_adapter.h"
+#include "modules/congestion_controller/rtp/transport_feedback_demuxer.h"
+#include "modules/pacing/packet_router.h"
+#include "modules/pacing/rtp_packet_pacer.h"
+#include "modules/pacing/task_queue_paced_sender.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "modules/remote_bitrate_estimator/augur_latency_stats.h"
+#include "modules/remote_bitrate_estimator/augur_multipath_agent.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/transport_feedback.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
+#include "logging/rtc_event_log/events/rtc_event_remote_estimate.h"
+#include "logging/rtc_event_log/events/rtc_event_route_change.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/rate_limiter.h"
@@ -98,7 +105,8 @@ RtpTransportControllerSend::RtpTransportControllerSend(
       network_available_(false),
       congestion_window_size_(DataSize::PlusInfinity()),
       is_congested_(false),
-      retransmission_rate_limiter_(&env_.clock(), kRetransmitWindowSizeMs) {
+      retransmission_rate_limiter_(&env_.clock(), kRetransmitWindowSizeMs),
+      latency_stats_(std::make_unique<AugurLatencyStats>()) {
   ParseFieldTrial(
       {&relay_bandwidth_cap_},
       env_.field_trials().Lookup("WebRTC-Bwe-NetworkRouteConstraints"));
@@ -107,6 +115,12 @@ RtpTransportControllerSend::RtpTransportControllerSend(
   initial_config_.event_log = &env_.event_log();
   initial_config_.key_value_config = &env_.field_trials();
   RTC_DCHECK(config.bitrate_config.start_bitrate_bps > 0);
+
+  // Augur: Set latency stats for TransportFeedbackDemuxer to call OnFrameAcked
+  feedback_demuxer_.SetAugurLatencyStats(latency_stats_.get());
+
+  // Augur: Expose latency stats globally for multipath agent (experimental).
+  SetGlobalAugurLatencyStats(latency_stats_.get());
 
   pacer_.SetPacingRates(
       DataRate::BitsPerSec(config.bitrate_config.start_bitrate_bps),
@@ -586,6 +600,15 @@ void RtpTransportControllerSend::NotifyBweOfPacedSentPacket(
     return;
   }
 
+  // Augur: Record frame sent time for U2 calculation
+  // Record when first packet of a frame is sent (frame_id = RTP timestamp)
+  if (latency_stats_ && packet.is_first_packet_of_frame() && 
+      packet.packet_type() == RtpPacketMediaType::kVideo) {
+    uint32_t frame_id = packet.Timestamp();  // RTP timestamp as frame_id
+    Timestamp send_time = Timestamp::Millis(env_.clock().TimeInMilliseconds());
+    latency_stats_->OnFrameSent(frame_id, send_time);
+  }
+
   RtpPacketSendInfo packet_info = RtpPacketSendInfo::From(packet, pacing_info);
   Timestamp creation_time =
       Timestamp::Millis(env_.clock().TimeInMilliseconds());
@@ -599,29 +622,8 @@ void RtpTransportControllerSend::OnTransportFeedback(
     const rtcp::TransportFeedback& feedback) {
   RTC_DCHECK_RUN_ON(&sequence_checker_);
   
-  // Augur extension: Parse and handle frame feedback extension
-  if (feedback.HasFrameFeedbackExtension()) {
-    uint32_t frame_id = feedback.frame_id();  // RTP timestamp of the frame
-    bool stall_flag = feedback.stall_flag();
-    
-    // Calculate end-to-end delay from feedback packet
-    // The delay can be calculated from the feedback timestamps
-    // For now, we log the frame feedback information
-    // In the future, we can calculate delay from feedback timestamps if needed
-    
-    RTC_LOG(LS_INFO) << "[Augur] Received frame feedback via TCC: "
-                     << "frame_id=" << frame_id << " (RTP timestamp)"
-                     << ", stall_flag=" << stall_flag;
-    
-    // TODO: Handle frame feedback
-    // - Associate frame_id (RTP timestamp) with specific frame
-    // - Calculate end-to-end delay from feedback timestamps if needed
-    // - Update frame state based on stall_flag (when implemented)
-    // - Trigger appropriate actions (e.g., adjust encoding, notify application)
-    // 
-    // Note: stall_flag is currently fixed to 0, will be implemented later
-  }
-  
+  // Augur: TransportFeedbackDemuxer will extract frame_id and stall_flag
+  // and call OnFrameAcked for U1 calculation
   feedback_demuxer_.OnTransportFeedback(feedback);
   absl::optional<TransportPacketsFeedback> feedback_msg =
       transport_feedback_adapter_.ProcessTransportFeedback(feedback,
@@ -716,8 +718,57 @@ void RtpTransportControllerSend::StartProcessPeriodicTasks() {
 
 void RtpTransportControllerSend::UpdateControllerWithTimeInterval() {
   RTC_DCHECK(controller_);
+  Timestamp now = Timestamp::Millis(env_.clock().TimeInMilliseconds());
+  
+  // Augur: Process latency statistics periodically (for U2 sampling)
+  if (latency_stats_) {
+    latency_stats_->ProcessPeriodic(now);
+    int u1_threshold_state = GetGlobalAugurU1ThresholdState();
+    int64_t u1_retransmit_threshold_ms = 200;
+    if (u1_threshold_state >= 0) {
+      u1_retransmit_threshold_ms =
+          static_cast<int64_t>(u1_threshold_state) *
+          AugurLatencyStats::kStateBinSizeMs;
+    }
+
+    const int64_t kU1MaxInFlightMs = 500;
+
+    AugurPrimaryLinkType primary_link = GetGlobalAugurPrimaryLink();
+    bool primary_is_cellular =
+        (primary_link == AugurPrimaryLinkType::kCellular);
+
+    if (!primary_is_cellular) {
+      std::vector<AugurLatencyStats::PendingFrameInfo> pending_frames =
+          latency_stats_->GetUnconfirmedFramesSnapshot();
+
+      if (!pending_frames.empty() && !video_rtp_senders_.empty()) {
+        for (const auto& frame : pending_frames) {
+          int64_t in_flight_ms = frame.in_flight_ms;
+          if (in_flight_ms <= 0 || in_flight_ms > kU1MaxInFlightMs) {
+            continue;
+          }
+          if (in_flight_ms < u1_retransmit_threshold_ms) {
+            continue;
+          }
+
+          RTC_LOG(LS_INFO) << "[Augur-U1-Retransmit] frame_id=" << frame.frame_id
+                           << ", in_flight_ms=" << in_flight_ms
+                           << ", u1_state=" << u1_threshold_state
+                           << ", u1_thresh_ms=" << u1_retransmit_threshold_ms;
+
+          RtpVideoSenderInterface* sender_interface =
+              video_rtp_senders_.front().get();
+          auto* sender = static_cast<RtpVideoSender*>(sender_interface);
+          sender->AugurRetransmitFrame(frame.frame_id);
+          latency_stats_->MarkFrameU1Retransmitted(frame.frame_id);
+          break;
+        }
+      }
+    }
+  }
+  
   ProcessInterval msg;
-  msg.at_time = Timestamp::Millis(env_.clock().TimeInMilliseconds());
+  msg.at_time = now;
   if (add_pacing_to_cwin_)
     msg.pacer_queue = pacer_.QueueSizeData();
   PostUpdates(controller_->OnProcessInterval(msg));

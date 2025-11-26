@@ -105,15 +105,32 @@ class TransportFeedback : public Rtpfb {
               PacketReadyCallback callback) const override;
 
   // ===== Augur extension (optional) =====
-  // 扩展字段：用于在 RTCP ACK 中反馈单帧卡顿与帧唯一ID
-  // - stall_flag_: 单帧卡顿标记（1 bit，按字节对齐存储）
-  // - frame_id_: 帧唯一标识（32-bit）
-  // 该扩展以可选尾部字段形式序列化：Flags(1B) | FrameId(4B)
+  // 扩展字段：用于在 RTCP ACK 中反馈多帧卡顿与帧唯一ID
+  // 格式：Flags(1B) | FrameCount(1B) | [FrameId(4B) | StallFlag(1B) | StallTimestamp(8B)] * FrameCount
+  // - Flags: bit0=1表示包含时间戳，bit1-7保留
+  // - FrameCount: 帧数量 (0-255)
+  // - FrameId: 帧唯一标识（32-bit RTP timestamp）
+  // - StallFlag: 单帧卡顿标记（1 byte: 0=no stall, 1=stall）
+  // - StallTimestamp: 卡顿发生时间戳（64-bit int64_t，毫秒，接收端本地时间）
   // 仅当 has_extension_ 为 true 时才会序列化。
+  struct FrameFeedback {
+    uint32_t frame_id;
+    bool stall_flag;
+    int64_t stall_timestamp_ms;  // 卡顿发生时间戳（render_time），0表示未提供
+  };
   void SetFrameFeedbackExtension(uint32_t frame_id, bool stall_flag);
+  void SetFrameFeedbackExtensions(const std::vector<std::pair<uint32_t, bool>>& frame_feedbacks);
+  void SetFrameFeedbackExtensionsWithTimestamp(
+      const std::vector<FrameFeedback>& frame_feedbacks);
   bool HasFrameFeedbackExtension() const { return has_extension_; }
-  uint32_t frame_id() const { return frame_id_; }
-  bool stall_flag() const { return stall_flag_; }
+  uint32_t frame_id() const { return frame_id_; }  // For backward compatibility, returns first frame_id
+  bool stall_flag() const { return stall_flag_; }  // For backward compatibility, returns first stall_flag
+  // Get all frame feedbacks (backward compatibility, returns without timestamp)
+  const std::vector<std::pair<uint32_t, bool>>& frame_feedbacks() const;
+  // Get all frame feedbacks with timestamp
+  const std::vector<FrameFeedback>& frame_feedbacks_with_timestamp() const {
+    return frame_feedbacks_with_timestamp_;
+  }
 
  private:
   // Size in bytes of a delta time in rtcp packet.
@@ -192,8 +209,14 @@ class TransportFeedback : public Rtpfb {
 
   // Augur optional extension
   bool has_extension_ = false;
+  bool has_timestamp_in_extension_ = false;  // Whether extension includes timestamps
+  // For backward compatibility: single frame feedback
   uint32_t frame_id_ = 0;
   bool stall_flag_ = false;
+  // Multiple frame feedbacks: vector of (frame_id, stall_flag) pairs (backward compatibility)
+  std::vector<std::pair<uint32_t, bool>> frame_feedbacks_;
+  // Multiple frame feedbacks with timestamp: vector of FrameFeedback
+  std::vector<FrameFeedback> frame_feedbacks_with_timestamp_;
 };
 
 }  // namespace rtcp

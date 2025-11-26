@@ -538,11 +538,29 @@ bool RtpVideoStreamReceiver2::OnReceivedPayloadData(
           kVideoPayloadTypeFrequency,
           rtp_packet.GetExtension<AbsoluteCaptureTimeExtension>()));
   if (packet_info.absolute_capture_time().has_value()) {
-    packet_info.set_local_capture_clock_offset(
+    absl::optional<TimeDelta> local_capture_clock_offset =
         capture_clock_offset_updater_.ConvertsToTimeDela(
             capture_clock_offset_updater_.AdjustEstimatedCaptureClockOffset(
                 packet_info.absolute_capture_time()
-                    ->estimated_capture_clock_offset)));
+                    ->estimated_capture_clock_offset));
+    
+    // CRITICAL DIAGNOSTIC: Log when local_capture_clock_offset is nullopt
+    static int local_capture_clock_offset_null_counter = 0;
+    if (!local_capture_clock_offset.has_value()) {
+      if (++local_capture_clock_offset_null_counter <= 20 || local_capture_clock_offset_null_counter % 100 == 0) {
+        // Check why it's nullopt - likely because remote_to_local_clock_offset_ is not set
+        absl::optional<int64_t> remote_to_local_offset = ntp_estimator_.EstimateRemoteToLocalClockOffset();
+        RTC_LOG(LS_WARNING) << "[Augur-Diagnostic] local_capture_clock_offset is nullopt:"
+                            << " rtp_timestamp=" << packet_info.rtp_timestamp()
+                            << ", has_absolute_capture_time=yes"
+                            << ", estimated_capture_clock_offset=" << (packet_info.absolute_capture_time()->estimated_capture_clock_offset.has_value() ? *packet_info.absolute_capture_time()->estimated_capture_clock_offset : -1)
+                            << ", remote_to_local_clock_offset=" << (remote_to_local_offset.has_value() ? *remote_to_local_offset : -1)
+                            << " (remote_to_local_clock_offset must be set for local_capture_clock_offset to be calculated)"
+                            << ", count=" << local_capture_clock_offset_null_counter;
+      }
+    }
+    
+    packet_info.set_local_capture_clock_offset(local_capture_clock_offset);
   }
   RTPVideoHeader& video_header = packet->video_header;
   video_header.rotation = kVideoRotation_0;
@@ -808,7 +826,135 @@ void RtpVideoStreamReceiver2::OnInsertedPacket(
           min_recv_time,                                     //
           max_recv_time,                                     //
           first_packet->timestamp,                           //
-          ntp_estimator_.Estimate(first_packet->timestamp),  //
+          [&]() {
+            // Augur: Prefer ACT (Absolute Capture Time) + SR-based clock offset
+            // to derive per-frame capture NTP time in the receiver's NTP clock
+            // domain. Fall back to SR-based RTP->NTP mapping if ACT or offset
+            // is unavailable.
+
+            int64_t ntp_time_ms = -1;
+
+            // First, try ACT + RemoteNtpTimeEstimator's remote-to-local
+            // clock offset.
+            absl::optional<int64_t> remote_to_local_q32x32 =
+                ntp_estimator_.EstimateRemoteToLocalClockOffset();
+
+            bool has_act = false;
+            int64_t capture_ntp_ms = 0;       // Capture system NTP domain.
+            int64_t capture_offset_ms = 0;    // CaptureClockOffset in ms.
+
+            if (remote_to_local_q32x32.has_value()) {
+              for (const RtpPacketInfo& info : packet_infos) {
+                absl::optional<AbsoluteCaptureTime> act_opt =
+                    info.absolute_capture_time();
+                if (act_opt.has_value()) {
+                  const AbsoluteCaptureTime& act = *act_opt;
+                  capture_ntp_ms =
+                      UQ32x32ToInt64Ms(act.absolute_capture_timestamp);
+                  if (act.estimated_capture_clock_offset.has_value()) {
+                    capture_offset_ms = Q32x32ToInt64Ms(
+                        *act.estimated_capture_clock_offset);
+                  }
+                  has_act = true;
+                  break;
+                }
+              }
+            }
+
+            if (has_act) {
+              // ACT definitions (simplified):
+              //   capture_ntp_ms: Capture system's NTP clock.
+              //   capture_offset_ms: CaptureClockOffset where
+              //     CaptureNtp = SenderNtp + CaptureClockOffset.
+              // RemoteNtpTimeEstimator gives us remote_to_local_q32x32, which
+              // is LocalNtp - SenderNtp in Q32.32 units.
+              //
+              // We want capture time in the receiver's NTP clock domain:
+              //   sender_capture_ntp_ms = capture_ntp_ms - capture_offset_ms;
+              //   local_capture_ntp_ms = sender_capture_ntp_ms + remote_to_local_ms;
+
+              int64_t remote_to_local_ms =
+                  Q32x32ToInt64Ms(*remote_to_local_q32x32);
+              int64_t sender_capture_ntp_ms =
+                  capture_ntp_ms - capture_offset_ms;
+              int64_t local_capture_ntp_ms =
+                  sender_capture_ntp_ms + remote_to_local_ms;
+
+              // Sanity-check the ACT-derived NTP time against the receiver's
+              // current NTP clock. If it places the frame unreasonably far in
+              // the past or future, treat it as invalid and fall back to the
+              // SR-based RTP->NTP mapping. This mirrors the sanity window used
+              // in RemoteNtpTimeEstimator::EstimateNtp.
+              int64_t now_ntp_ms = clock_->CurrentNtpInMilliseconds();
+              int64_t age_ms = now_ntp_ms - local_capture_ntp_ms;
+              constexpr int64_t kMaxFrameAgeMs = 60 * 1000;  // 60s in the past.
+              constexpr int64_t kMaxFutureMs = 5 * 1000;     // 5s in the future.
+              bool ntp_sane = (age_ms >= -kMaxFutureMs && age_ms <= kMaxFrameAgeMs);
+
+              if (ntp_sane) {
+                ntp_time_ms = local_capture_ntp_ms;
+
+                static int act_ntp_log_counter = 0;
+                if (++act_ntp_log_counter <= 20 ||
+                    act_ntp_log_counter % 100 == 0) {
+                  RTC_LOG(LS_INFO)
+                      << "[Augur-ACT] Using ACT+SR offset for ntp_time_ms:"
+                      << " rtp_timestamp=" << first_packet->timestamp
+                      << ", capture_ntp_ms=" << capture_ntp_ms
+                      << ", capture_offset_ms=" << capture_offset_ms
+                      << ", remote_to_local_ms=" << remote_to_local_ms
+                      << ", ntp_time_ms(local_capture_ntp_ms)=" << ntp_time_ms
+                      << ", age_ms=" << age_ms
+                      << ", has_act_packets=" << packet_infos.size();
+                }
+              } else {
+                static int act_ntp_reject_log_counter = 0;
+                if (++act_ntp_reject_log_counter <= 20 ||
+                    act_ntp_reject_log_counter % 100 == 0) {
+                  RTC_LOG(LS_WARNING)
+                      << "[Augur-ACT] ACT+SR ntp_time_ms rejected as insane:"
+                      << " rtp_timestamp=" << first_packet->timestamp
+                      << ", capture_ntp_ms=" << capture_ntp_ms
+                      << ", capture_offset_ms=" << capture_offset_ms
+                      << ", remote_to_local_ms=" << remote_to_local_ms
+                      << ", local_capture_ntp_ms=" << local_capture_ntp_ms
+                      << ", now_ntp_ms=" << now_ntp_ms
+                      << ", age_ms=" << age_ms
+                      << " (kMaxFrameAgeMs=" << kMaxFrameAgeMs
+                      << ", kMaxFutureMs=" << kMaxFutureMs << ")"
+                      << ", count=" << act_ntp_reject_log_counter;
+                }
+                // Leave ntp_time_ms as -1 to trigger SR-based fallback.
+              }
+            }
+
+            if (ntp_time_ms < 0) {
+              // Fallback: SR-based RTP->NTP mapping via RemoteNtpTimeEstimator.
+              ntp_time_ms = ntp_estimator_.Estimate(first_packet->timestamp);
+
+              static int ntp_estimate_log_counter = 0;
+              if (ntp_time_ms < 0) {
+                // CRITICAL DIAGNOSTIC: Check why Estimate() failed
+                absl::optional<int64_t> clock_offset =
+                    ntp_estimator_.EstimateRemoteToLocalClockOffset();
+                if (++ntp_estimate_log_counter <= 20 ||
+                    ntp_estimate_log_counter % 100 == 0) {
+                  RTC_LOG(LS_WARNING)
+                      << "[Augur-RTCP] ntp_estimator_.Estimate() failed:"
+                      << " rtp_timestamp=" << first_packet->timestamp
+                      << ", ntp_time_ms=" << ntp_time_ms
+                      << ", clock_offset="
+                      << (clock_offset.has_value() ? *clock_offset : -1)
+                      << " (possible reasons: 1) ntp_estimator not trained yet, "
+                      << "2) RTP timestamp out of trained range, "
+                      << "3) rtp_to_ntp_ mapping invalid)"
+                      << ", count=" << ntp_estimate_log_counter;
+                }
+              }
+            }
+
+            return ntp_time_ms;
+          }(),  //
           last_packet.video_header.video_timing,             //
           first_packet->payload_type,                        //
           first_packet->codec(),                             //
@@ -1168,36 +1314,139 @@ bool RtpVideoStreamReceiver2::DeliverRtcp(const uint8_t* rtcp_packet,
                                           size_t rtcp_packet_length) {
   RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
 
+  // CRITICAL DIAGNOSTIC: Log RTCP packet reception
+  static int rtcp_packet_counter = 0;
+  if (++rtcp_packet_counter <= 20 || rtcp_packet_counter % 100 == 0) {
+    RTC_LOG(LS_INFO) << "[Augur-RTCP] DeliverRtcp called:"
+                     << " packet_length=" << rtcp_packet_length
+                     << ", receiving_=" << (receiving_ ? "yes" : "no")
+                     << ", count=" << rtcp_packet_counter;
+  }
+
   if (!receiving_) {
+    static int not_receiving_counter = 0;
+    if (++not_receiving_counter <= 10 || not_receiving_counter % 100 == 0) {
+      RTC_LOG(LS_WARNING) << "[Augur-RTCP] DeliverRtcp: not receiving (skipping RTCP processing)"
+                          << ", count=" << not_receiving_counter;
+    }
     return false;
   }
 
   rtp_rtcp_->IncomingRtcpPacket(
       rtc::MakeArrayView(rtcp_packet, rtcp_packet_length));
 
-  absl::optional<TimeDelta> rtt = rtp_rtcp_->LastRtt();
-  if (!rtt.has_value()) {
-    // Waiting for valid rtt.
-    return true;
+  TimeDelta effective_rtt = rtp_rtcp_->ExpectedRetransmissionTime();
+  absl::optional<TimeDelta> rtt_opt = rtp_rtcp_->LastRtt();
+  if (rtt_opt.has_value()) {
+    effective_rtt = *rtt_opt;
+  } else {
+    static int no_rtt_counter = 0;
+    if (++no_rtt_counter <= 20 || no_rtt_counter % 100 == 0) {
+      RTC_LOG(LS_INFO) << "[Augur-RTCP] Waiting for valid RTT (RTT not available yet)"
+                       << ", using fallback_rtt_ms=" << effective_rtt.ms()
+                       << " from ExpectedRetransmissionTime()"
+                       << ", count=" << no_rtt_counter;
+    }
   }
 
   absl::optional<RtpRtcpInterface::SenderReportStats> last_sr =
       rtp_rtcp_->GetSenderReportStats();
   if (!last_sr.has_value()) {
     // Waiting for RTCP.
+    static int no_sr_log_counter = 0;
+    if (++no_sr_log_counter <= 10 || no_sr_log_counter % 100 == 0) {
+      RTC_LOG(LS_INFO) << "[Augur-RTCP] No RTCP SR received yet (waiting for SR)"
+                       << ", rtt=" << effective_rtt.ms() << "ms"
+                       << ", count=" << no_sr_log_counter;
+    }
     return true;
   }
   int64_t time_since_received = clock_->CurrentNtpInMilliseconds() -
                                 last_sr->last_arrival_timestamp.ToMs();
   // Don't use old SRs to estimate time.
-  if (time_since_received <= 1) {
-    ntp_estimator_.UpdateRtcpTimestamp(*rtt, last_sr->last_remote_timestamp,
+  // CRITICAL FIX: Original threshold of 1ms was too strict, causing many valid
+  // RTCP SRs to be rejected (2ms, 15ms, 63ms delays are common in mobile networks).
+  // Changed to 1000ms (1 second) to allow reasonable processing delays while
+  // still rejecting truly stale SRs.
+  constexpr int64_t kMaxTimeSinceReceivedMs = 1000;  // 1 second
+  static int sr_update_log_counter = 0;
+  
+  if (time_since_received <= kMaxTimeSinceReceivedMs) {
+    // Check state before update
+    absl::optional<int64_t> clock_offset_before = ntp_estimator_.EstimateRemoteToLocalClockOffset();
+    int64_t test_ntp_before = ntp_estimator_.Estimate(last_sr->last_remote_rtp_timestamp);
+    bool was_trained_before = (test_ntp_before >= 0);
+    
+    // CRITICAL: Check UpdateRtcpTimestamp return value to diagnose why ntp_estimator_ may not be trained
+    bool update_result = ntp_estimator_.UpdateRtcpTimestamp(effective_rtt, last_sr->last_remote_timestamp,
                                        last_sr->last_remote_rtp_timestamp);
+    
+    // Check state after update
     absl::optional<int64_t> remote_to_local_clock_offset =
         ntp_estimator_.EstimateRemoteToLocalClockOffset();
+    int64_t test_ntp_after = ntp_estimator_.Estimate(last_sr->last_remote_rtp_timestamp);
+    bool is_trained_after = (test_ntp_after >= 0);
+    
+    // Infer UpdateMeasurements result from state changes
+    // If update_result is false, it was kInvalidMeasurement
+    // If clock_offset changed from nullopt to value, it was likely kNewMeasurement
+    // If clock_offset stayed nullopt, it might be kSameMeasurement or still need more samples
+    bool likely_new_measurement = (!clock_offset_before.has_value() && remote_to_local_clock_offset.has_value());
+    bool likely_same_measurement = (update_result && clock_offset_before.has_value() == remote_to_local_clock_offset.has_value() && !likely_new_measurement);
+    bool likely_invalid_measurement = (!update_result);
+    
     if (remote_to_local_clock_offset.has_value()) {
       capture_clock_offset_updater_.SetRemoteToLocalClockOffset(
           *remote_to_local_clock_offset);
+    }
+    
+    if (++sr_update_log_counter <= 20 || sr_update_log_counter % 50 == 0) {
+      RTC_LOG(LS_INFO) << "[Augur-RTCP] RTCP SR updated:"
+                       << " rtp_ts=" << last_sr->last_remote_rtp_timestamp
+                       << ", ntp_time=" << last_sr->last_remote_timestamp.ToMs()
+                       << ", time_since_received=" << time_since_received << "ms"
+                       << ", rtt=" << effective_rtt.ms() << "ms"
+                       << ", update_result=" << (update_result ? "true" : "false")
+                       << ", likely_result=" << (likely_invalid_measurement ? "kInvalidMeasurement" : 
+                                                 likely_same_measurement ? "kSameMeasurement" : 
+                                                 likely_new_measurement ? "kNewMeasurement" : "unknown")
+                       << ", clock_offset_before=" << (clock_offset_before.has_value() ? *clock_offset_before : -1)
+                       << ", clock_offset_after=" << (remote_to_local_clock_offset.has_value() ? *remote_to_local_clock_offset : -1)
+                       << ", was_trained=" << (was_trained_before ? "yes" : "no")
+                       << ", is_trained=" << (is_trained_after ? "yes" : "no")
+                       << ", test_ntp_before=" << test_ntp_before
+                       << ", test_ntp_after=" << test_ntp_after
+                       << ", count=" << sr_update_log_counter;
+    }
+    
+    // Log when estimator becomes trained
+    static bool was_trained = false;
+    if (is_trained_after && !was_trained) {
+      RTC_LOG(LS_INFO) << "[Augur-RTCP] ntp_estimator_ is now trained (can estimate NTP time from RTP timestamp)"
+                       << " after " << sr_update_log_counter << " RTCP SR updates";
+      was_trained = true;
+    } else if (!is_trained_after && was_trained) {
+      RTC_LOG(LS_WARNING) << "[Augur-RTCP] ntp_estimator_ lost training (measurements may have been cleared)";
+      was_trained = false;
+    }
+    
+    // Log if estimator is not trained after many updates
+    if (!is_trained_after && sr_update_log_counter >= 10 && sr_update_log_counter % 10 == 0) {
+      RTC_LOG(LS_WARNING) << "[Augur-RTCP] ntp_estimator_ still not trained after " << sr_update_log_counter 
+                          << " RTCP SR updates"
+                          << " (may need at least 2 different RTP/NTP timestamp pairs)"
+                          << ", update_result=" << (update_result ? "true" : "false")
+                          << ", likely_result=" << (likely_invalid_measurement ? "kInvalidMeasurement" : 
+                                                    likely_same_measurement ? "kSameMeasurement" : 
+                                                    likely_new_measurement ? "kNewMeasurement" : "unknown");
+    }
+  } else {
+    static int sr_too_old_log_counter = 0;
+    if (++sr_too_old_log_counter <= 10 || sr_too_old_log_counter % 100 == 0) {
+      RTC_LOG(LS_WARNING) << "[Augur-RTCP] RTCP SR too old (not updating ntp_estimator):"
+                          << " time_since_received=" << time_since_received << "ms"
+                          << " (threshold=" << kMaxTimeSinceReceivedMs << "ms, SR may be delayed or not received frequently)"
+                          << ", count=" << sr_too_old_log_counter;
     }
   }
 

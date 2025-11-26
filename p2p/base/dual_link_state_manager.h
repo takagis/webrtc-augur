@@ -18,6 +18,7 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
+#include "modules/remote_bitrate_estimator/augur_multipath_agent.h"
 #include "p2p/base/connection.h"
 #include "rtc_base/system/rtc_export.h"
 #include "rtc_base/thread_annotations.h"
@@ -28,7 +29,7 @@ namespace cricket {
 class P2PTransportChannel;
 
 // Manages state for dual-link mechanism (WiFi and Cellular connections)
-class RTC_EXPORT DualLinkStateManager {
+class RTC_EXPORT DualLinkStateManager : public webrtc::AugurRttCdfProvider {
  public:
   struct LinkState {
     LinkType type;
@@ -95,6 +96,14 @@ class RTC_EXPORT DualLinkStateManager {
 
   uint32_t GetCellularConnectionId() const;
 
+  Connection* GetPrimaryConnection() const;
+
+  // Augur: Get the current cellular connection pointer (may be nullptr if
+  // cellular is not available or not active). This does not depend on the
+  // current primary_link_ and is intended for steering selected packets over
+  // the backup cellular path.
+  Connection* GetCellularConnection() const;
+
   // PING message format (8 bytes)
   // Magic(1) | LinkType(1) | Sequence(2) | Timestamp(4, ms relative)
   static constexpr uint8_t kPingMessageMagic = 0x01;  // Magic byte for identification
@@ -138,6 +147,7 @@ class RTC_EXPORT DualLinkStateManager {
   void UpdateRttStats(LinkType link_type, int64_t rtt_ms);
   int64_t GetCellularRtt() const;  // Get current cellular RTT (ms)
   int64_t GetWiFiRtt() const;      // Get current WiFi RTT (ms)
+  double GetCellularRttCdf(double t_ms) const override;  // P(RTT_cell <= t_ms)
   
   // Check if sequence is in pending pings (for request/response detection)
   bool IsPendingPing(uint32_t sequence) const;
@@ -148,6 +158,7 @@ class RTC_EXPORT DualLinkStateManager {
  private:
   // Periodic task
   void ScheduleNextPing();
+  void MaybeUpdatePrimaryPath();
   
   // Clean up expired PING requests
   void CleanupExpiredPings();
@@ -160,6 +171,7 @@ class RTC_EXPORT DualLinkStateManager {
   // Pending PINGs: sequence -> PendingPing
   std::map<uint32_t, PendingPing> pending_pings_ 
       RTC_GUARDED_BY(network_thread_checker_);
+  uint32_t ping_sequence_ RTC_GUARDED_BY(network_thread_checker_) = 0;
   
   // Periodic task
   bool periodic_ping_enabled_ RTC_GUARDED_BY(network_thread_checker_) = false;
@@ -176,6 +188,8 @@ class RTC_EXPORT DualLinkStateManager {
   void UpdateLinkState(LinkType type, Connection* connection);
 
   P2PTransportChannel* transport_channel_;
+  LinkType primary_link_;
+  std::unique_ptr<webrtc::AugurMultipathAgent> multipath_agent_;
   LinkState wifi_state_;
   LinkState cellular_state_;
   

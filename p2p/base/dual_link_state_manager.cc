@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "api/task_queue/pending_task_safety_flag.h"
+#include "modules/remote_bitrate_estimator/augur_latency_stats.h"
 #include "p2p/base/connection.h"
 #include "p2p/base/p2p_transport_channel.h"
 #include "rtc_base/byte_buffer.h"
@@ -26,10 +27,13 @@ using ::webrtc::SafeTask;
 namespace cricket {
 
 DualLinkStateManager::DualLinkStateManager(P2PTransportChannel* transport_channel)
-    : transport_channel_(transport_channel) {
+    : transport_channel_(transport_channel),
+      primary_link_(LinkType::kWiFi) {
   RTC_DCHECK(transport_channel_);
   // SequenceChecker will be attached when methods are called on network thread
   // task_safety_ is automatically initialized
+
+  webrtc::SetGlobalAugurPrimaryLink(webrtc::AugurPrimaryLinkType::kWiFi);
 }
 
 DualLinkStateManager::~DualLinkStateManager() {
@@ -175,6 +179,37 @@ uint32_t DualLinkStateManager::GetWiFiConnectionId() const {
 uint32_t DualLinkStateManager::GetCellularConnectionId() const {
   RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return cellular_state_.connection ? cellular_state_.connection->id() : 0;
+}
+
+Connection* DualLinkStateManager::GetPrimaryConnection() const {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+
+  // Prefer the configured primary link if available.
+  if (primary_link_ == LinkType::kCellular) {
+    if (HasCellularConnection()) {
+      return cellular_state_.connection;
+    }
+    if (HasWiFiConnection()) {
+      return wifi_state_.connection;
+    }
+  } else {
+    if (HasWiFiConnection()) {
+      return wifi_state_.connection;
+    }
+    if (HasCellularConnection()) {
+      return cellular_state_.connection;
+    }
+  }
+
+  return nullptr;
+}
+
+Connection* DualLinkStateManager::GetCellularConnection() const {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  if (cellular_state_.is_active && cellular_state_.connection) {
+    return cellular_state_.connection;
+  }
+  return nullptr;
 }
 
 // PING message format implementation
@@ -452,17 +487,23 @@ void DualLinkStateManager::PeriodicPingTask() {
   bool is_active = cellular_state_.is_active;
   bool is_pruned = (cellular_state_.connection ? cellular_state_.connection->pruned() : false);
   bool is_writable = (cellular_state_.connection ? cellular_state_.connection->writable() : false);
-  
+
   RTC_LOG(LS_VERBOSE) << "[DualLink-PING] PeriodicPingTask: has_cellular=" << (has_cellular ? "yes" : "no")
                    << ", connection=" << (cellular_state_.connection ? cellular_state_.connection->id() : 0)
                    << ", has_connection=" << has_connection
                    << ", is_active=" << is_active
                    << ", pruned=" << is_pruned
                    << ", writable=" << is_writable;
-  
+
   if (has_cellular) {
     RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Sending PING via Cellular";
     SendPing(LinkType::kCellular);
+
+    // When WiFi is available, also probe WiFi RTT.
+    if (HasWiFiConnection()) {
+      RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Sending PING via WiFi (probe)";
+      SendPing(LinkType::kWiFi);
+    }
   } else {
     RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Cellular connection not available, stopping periodic PING"
                         << " (has_connection=" << has_connection
@@ -513,9 +554,9 @@ void DualLinkStateManager::SendPing(LinkType link_type) {
   // Clean up expired PINGs before sending new one
   CleanupExpiredPings();
   
-  // Increment sequence number
-  state->ping_sequence++;
-  uint32_t sequence = state->ping_sequence;
+  // Increment global sequence number to avoid collisions between links
+  ping_sequence_++;
+  uint32_t sequence = ping_sequence_;
   
   // Get current timestamp (microseconds)
   int64_t timestamp_us = rtc::TimeMicros();
@@ -679,6 +720,30 @@ void DualLinkStateManager::UpdateRttStats(LinkType link_type, int64_t rtt_ms) {
                        << ", max_rtt=" << state->max_rtt_ms << "ms"
                        << ", samples=" << state->rtt_history.size();
     }
+
+    // For cellular link, periodically update Augur multipath policy
+    // using the latest RTT distribution and latency statistics.
+    if (link_type == LinkType::kCellular) {
+      if (!multipath_agent_) {
+        webrtc::AugurLatencyStats* latency_stats =
+            webrtc::GetGlobalAugurLatencyStats();
+        if (latency_stats) {
+          webrtc::AugurMultipathAgent::PolicyConfig config;
+          multipath_agent_ = std::make_unique<webrtc::AugurMultipathAgent>(
+              latency_stats, this, config);
+          RTC_LOG(LS_INFO)
+              << "[Augur-Policy] MultipathAgent created in DualLinkStateManager";
+        }
+      }
+
+      if (multipath_agent_) {
+        multipath_agent_->UpdatePolicy();
+      }
+    }
+  }
+
+  if (multipath_agent_) {
+    MaybeUpdatePrimaryPath();
   }
 }
 
@@ -690,6 +755,25 @@ int64_t DualLinkStateManager::GetCellularRtt() const {
 int64_t DualLinkStateManager::GetWiFiRtt() const {
   RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return wifi_state_.last_rtt_ms;
+}
+
+double DualLinkStateManager::GetCellularRttCdf(double t_ms) const {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  if (t_ms <= 0.0) {
+    return 0.0;
+  }
+  const std::vector<int64_t>& history = cellular_state_.rtt_history;
+  if (history.empty()) {
+    return 0.0;
+  }
+  int64_t le_count = 0;
+  for (int64_t rtt_ms : history) {
+    if (rtt_ms <= static_cast<int64_t>(t_ms)) {
+      ++le_count;
+    }
+  }
+  return static_cast<double>(le_count) /
+         static_cast<double>(history.size());
 }
 
 bool DualLinkStateManager::IsPendingPing(uint32_t sequence) const {
@@ -722,5 +806,96 @@ void DualLinkStateManager::CleanupExpiredPings() {
   }
 }
 
-}  // namespace cricket
+void DualLinkStateManager::MaybeUpdatePrimaryPath() {
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
 
+  if (!multipath_agent_) {
+    return;
+  }
+
+  webrtc::AugurLatencyStats* latency_stats = webrtc::GetGlobalAugurLatencyStats();
+  if (!latency_stats) {
+    return;
+  }
+
+  int64_t oldest_inflight_ms = latency_stats->GetOldestInFlightMs();
+  if (oldest_inflight_ms < 0) {
+    return;
+  }
+
+  bool u2_triggers_switch =
+      multipath_agent_->ShouldSwitchPrimaryToCellular(oldest_inflight_ms);
+
+  int64_t wifi_rtt_ms = GetWiFiRtt();
+  int64_t cell_rtt_ms = GetCellularRtt();
+  int u2_threshold_state = multipath_agent_->u2_threshold_state();
+
+  auto map_ms_to_state = [](int64_t ms) {
+    if (ms < 0) {
+      return -1;
+    }
+    if (ms >= webrtc::AugurLatencyStats::kMaxInFlightMs) {
+      return webrtc::AugurLatencyStats::kNumStates - 1;
+    }
+    int state_index = static_cast<int>(ms / webrtc::AugurLatencyStats::kStateBinSizeMs);
+    if (state_index < 0) {
+      state_index = 0;
+    }
+    if (state_index >= webrtc::AugurLatencyStats::kNumStates) {
+      state_index = webrtc::AugurLatencyStats::kNumStates - 1;
+    }
+    return state_index;
+  };
+
+  if (primary_link_ == LinkType::kWiFi) {
+    RTC_LOG(LS_INFO) << "[Augur-Policy] U2 decision (WiFi primary):"
+                     << " oldest_inflight_ms=" << oldest_inflight_ms
+                     << ", u2_triggers_switch=" << (u2_triggers_switch ? "true" : "false")
+                     << ", wifi_rtt_ms=" << wifi_rtt_ms
+                     << ", cell_rtt_ms=" << cell_rtt_ms
+                     << ", has_cellular=" << (HasCellularConnection() ? "yes" : "no");
+    // Pure U2 policy: rely only on ShouldSwitchPrimaryToCellular(T1) and
+    // cellular link availability, without additional WiFi/Cell RTT gating.
+    bool rtt_gate_ok = (wifi_rtt_ms > 0 && cell_rtt_ms > 0 &&
+                        cell_rtt_ms < wifi_rtt_ms);
+    if (u2_triggers_switch && HasCellularConnection() && rtt_gate_ok) {
+      primary_link_ = LinkType::kCellular;
+      webrtc::SetGlobalAugurPrimaryLink(webrtc::AugurPrimaryLinkType::kCellular);
+      RTC_LOG(LS_INFO) << "[Augur-Policy] Primary path switched to Cellular: "
+                       << "oldest_inflight_ms=" << oldest_inflight_ms
+                       << ", wifi_rtt_ms=" << wifi_rtt_ms
+                       << ", cell_rtt_ms=" << cell_rtt_ms;
+    }
+  } else {
+    bool wifi_available = HasWiFiConnection();
+    // Pure U2 policy: when U2 no longer triggers (capacity recovered) and
+    // WiFi is available, switch primary path back to WiFi.
+    int wifi_state_index = map_ms_to_state(wifi_rtt_ms);
+    bool wifi_good = wifi_available &&
+                     (wifi_rtt_ms > 0) &&
+                     (u2_threshold_state >= 0) &&
+                     (wifi_state_index >= 0) &&
+                     (wifi_state_index < u2_threshold_state);
+    bool wifi_recovered = wifi_good;
+
+    RTC_LOG(LS_INFO) << "[Augur-Policy] U2 recovery decision (Cellular primary):"
+                     << " oldest_inflight_ms=" << oldest_inflight_ms
+                     << ", u2_triggers_switch=" << (u2_triggers_switch ? "true" : "false")
+                     << ", wifi_rtt_ms=" << wifi_rtt_ms
+                     << ", cell_rtt_ms=" << cell_rtt_ms
+                     << ", wifi_available=" << (wifi_available ? "yes" : "no")
+                     << ", wifi_recovered=" << (wifi_recovered ? "true" : "false")
+                     << ", wifi_state_index=" << wifi_state_index
+                     << ", u2_threshold_state=" << u2_threshold_state;
+    if (wifi_recovered) {
+      primary_link_ = LinkType::kWiFi;
+      webrtc::SetGlobalAugurPrimaryLink(webrtc::AugurPrimaryLinkType::kWiFi);
+      RTC_LOG(LS_INFO) << "[Augur-Policy] Primary path switched back to WiFi: "
+                       << "oldest_inflight_ms=" << oldest_inflight_ms
+                       << ", wifi_rtt_ms=" << wifi_rtt_ms
+                       << ", cell_rtt_ms=" << cell_rtt_ms;
+    }
+  }
+}
+
+}  // namespace cricket

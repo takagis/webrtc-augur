@@ -122,6 +122,22 @@ absl::optional<RtpSequenceNumberMap::Info> RtpSequenceNumberMap::Get(
              : absl::nullopt;
 }
 
+std::vector<uint16_t> RtpSequenceNumberMap::GetFrameSequenceNumbers(
+    uint32_t timestamp) const {
+  std::vector<uint16_t> result;
+  if (associations_.empty()) {
+    return result;
+  }
+
+  for (const Association& assoc : associations_) {
+    if (assoc.info.timestamp == timestamp) {
+      result.push_back(assoc.sequence_number);
+    }
+  }
+
+  return result;
+}
+
 size_t RtpSequenceNumberMap::AssociationCountForTesting() const {
   return associations_.size();
 }

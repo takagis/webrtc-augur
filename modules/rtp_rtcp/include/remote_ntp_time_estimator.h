@@ -61,12 +61,27 @@ class RemoteNtpTimeEstimator {
   absl::optional<int64_t> EstimateRemoteToLocalClockOffset();
 
  private:
+  // Helper to unwrap 32-bit RTP timestamps into a monotonic 64-bit space
+  // for epoch detection. This is independent from the internal unwrapping
+  // used by RtpToNtpEstimator and is only used to track the RTP ranges of
+  // RTCP SRs and incoming frames.
+  int64_t UnwrapRtp(uint32_t rtp_timestamp);
+
   Clock* clock_;
   // Offset is measured with the same precision as NtpTime: in 1/2^32 seconds ~=
   // 0.2 ns.
   MovingMedianFilter<int64_t> ntp_clocks_offset_estimator_;
   RtpToNtpEstimator rtp_to_ntp_;
   Timestamp last_timing_log_ = Timestamp::MinusInfinity();
+
+  // Augur: RTP epoch tracking for video. We track the unwrapped RTP range of
+  // RTCP SR samples and use it to detect when incoming frames belong to a
+  // different epoch (e.g., after a large RTP jump), at which point we reset
+  // the RTP->NTP estimator and retrain on the new epoch.
+  int64_t min_rtp_timestamp_observed_ = 0;
+  int64_t max_rtp_timestamp_observed_ = 0;
+  int64_t last_unwrapped_rtp_timestamp_ = 0;
+  bool has_last_unwrapped_rtp_ = false;
 };
 
 }  // namespace webrtc

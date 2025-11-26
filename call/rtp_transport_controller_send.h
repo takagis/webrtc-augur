@@ -37,6 +37,7 @@
 #include "modules/pacing/rtp_packet_pacer.h"
 #include "modules/pacing/task_queue_paced_sender.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "modules/remote_bitrate_estimator/augur_latency_stats.h"
 #include "rtc_base/network_route.h"
 #include "rtc_base/race_checker.h"
 #include "rtc_base/task_utils/repeating_task.h"
@@ -208,6 +209,9 @@ class RtpTransportControllerSend final
   RateLimiter retransmission_rate_limiter_;
 
   ScopedTaskSafety safety_;
+
+  // Augur: Latency statistics module
+  std::unique_ptr<AugurLatencyStats> latency_stats_ RTC_GUARDED_BY(&sequence_checker_);
 };
 
 }  // namespace webrtc

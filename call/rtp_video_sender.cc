@@ -877,6 +877,17 @@ std::vector<RtpSequenceNumberMap::Info> RtpVideoSender::GetSentRtpPacketInfos(
   return std::vector<RtpSequenceNumberMap::Info>();
 }
 
+void RtpVideoSender::AugurRetransmitFrame(uint32_t frame_rtp_timestamp) {
+  RTC_DCHECK_RUN_ON(&transport_checker_);
+  MutexLock lock(&mutex_);
+
+  for (const RtpStreamSender& stream : rtp_streams_) {
+    uint32_t start_ts = stream.rtp_rtcp->StartTimestamp();
+    uint32_t media_ts = frame_rtp_timestamp - start_ts;
+    stream.rtp_rtcp->AugurRetransmitFrame(media_ts);
+  }
+}
+
 int RtpVideoSender::ProtectionRequest(const FecProtectionParams* delta_params,
                                       const FecProtectionParams* key_params,
                                       uint32_t* sent_video_rate_bps,

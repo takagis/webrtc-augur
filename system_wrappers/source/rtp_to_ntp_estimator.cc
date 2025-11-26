@@ -70,6 +70,23 @@ void RtpToNtpEstimator::UpdateParameters() {
   double k = covariance_xy / variance_x;
   double b = avg_y - k * avg_x;
   params_ = {{.slope = k, .offset = b}};
+
+  // Augur: Diagnostic logging for RTP->NTP regression parameters.
+  // This helps us understand when the estimator actually becomes trained
+  // and what frequency/offset it has inferred from RTCP SR samples.
+  static int params_log_counter = 0;
+  if (++params_log_counter <= 20 || params_log_counter % 100 == 0) {
+    // k is in NTP units per RTP tick. Convert to an approximate kHz for
+    // easier reasoning: frequency_khz = (2^32 / 1000) / k.
+    static constexpr double kNtpUnitPerMs = 4.294967296E6;  // 2^32 / 1000.
+    double freq_khz = (std::fabs(k) > 1e-12) ? kNtpUnitPerMs / k : 0.0;
+
+    RTC_LOG(LS_INFO) << "[Augur-RTCP-RtpToNtp] UpdateParameters: n=" << n
+                     << ", slope=" << k
+                     << ", offset=" << b
+                     << ", estimated_freq_khz=" << freq_khz
+                     << ", log_count=" << params_log_counter;
+  }
 }
 
 RtpToNtpEstimator::UpdateResult RtpToNtpEstimator::UpdateMeasurements(
@@ -93,24 +110,51 @@ RtpToNtpEstimator::UpdateResult RtpToNtpEstimator::UpdateMeasurements(
 
   uint64_t ntp_new = static_cast<uint64_t>(new_measurement.ntp_time);
   bool invalid_sample = false;
+  const char* invalid_reason = "none";
+  int64_t old_rtp_timestamp = 0;
+  uint64_t old_ntp = 0;
   if (!measurements_.empty()) {
-    int64_t old_rtp_timestamp = measurements_.front().unwrapped_rtp_timestamp;
-    uint64_t old_ntp = static_cast<uint64_t>(measurements_.front().ntp_time);
+    old_rtp_timestamp = measurements_.front().unwrapped_rtp_timestamp;
+    old_ntp = static_cast<uint64_t>(measurements_.front().ntp_time);
     if (ntp_new <= old_ntp || ntp_new > old_ntp + kMaxAllowedRtcpNtpInterval) {
       invalid_sample = true;
+      invalid_reason = "ntp_non_monotonic_or_jump";
     } else if (unwrapped_rtp_timestamp <= old_rtp_timestamp) {
       RTC_LOG(LS_WARNING)
           << "Newer RTCP SR report with older RTP timestamp, dropping";
       invalid_sample = true;
+      invalid_reason = "rtp_not_increasing";
     } else if (unwrapped_rtp_timestamp - old_rtp_timestamp > (1 << 25)) {
       // Sanity check. No jumps too far into the future in rtp.
       invalid_sample = true;
+      invalid_reason = "rtp_jump_too_large";
     }
   }
+
+  size_t measurements_size_before = measurements_.size();
 
   if (invalid_sample) {
     ++consecutive_invalid_samples_;
     if (consecutive_invalid_samples_ < kMaxInvalidSamples) {
+      // Augur: Log individual invalid samples to understand why SRs are
+      // rejected. Limit frequency to avoid log spam.
+      static int invalid_log_counter = 0;
+      if (++invalid_log_counter <= 20 || invalid_log_counter % 100 == 0) {
+        RTC_LOG(LS_INFO)
+            << "[Augur-RTCP-RtpToNtp] UpdateMeasurements: INVALID sample"
+            << " rtp=" << rtp_timestamp
+            << " unwrapped_rtp=" << unwrapped_rtp_timestamp
+            << " ntp_ms=" << ntp.ToMs()
+            << " old_rtp=" << old_rtp_timestamp
+            << " old_ntp_ms="
+            << (measurements_size_before > 0
+                    ? measurements_.front().ntp_time.ToMs()
+                    : -1)
+            << " reason=" << invalid_reason
+            << " consecutive_invalid=" << consecutive_invalid_samples_
+            << " measurements_size_before=" << measurements_size_before
+            << " log_count=" << invalid_log_counter;
+      }
       return kInvalidMeasurement;
     }
     RTC_LOG(LS_WARNING) << "Multiple consecutively invalid RTCP SR reports, "
@@ -128,6 +172,19 @@ RtpToNtpEstimator::UpdateResult RtpToNtpEstimator::UpdateMeasurements(
 
   // List updated, calculate new parameters.
   UpdateParameters();
+
+  // Augur: Log accepted measurements occasionally to verify that the
+  // estimator is being trained with sane RTP/NTP points.
+  static int accepted_log_counter = 0;
+  if (++accepted_log_counter <= 20 || accepted_log_counter % 100 == 0) {
+    RTC_LOG(LS_INFO)
+        << "[Augur-RTCP-RtpToNtp] UpdateMeasurements: ACCEPTED sample"
+        << " rtp=" << rtp_timestamp
+        << " unwrapped_rtp=" << unwrapped_rtp_timestamp
+        << " ntp_ms=" << ntp.ToMs()
+        << " measurements_size_after=" << measurements_.size()
+        << " log_count=" << accepted_log_counter;
+  }
   return kNewMeasurement;
 }
 
@@ -148,6 +205,21 @@ double RtpToNtpEstimator::EstimatedFrequencyKhz() const {
   }
   static constexpr double kNtpUnitPerMs = 4.294967296E6;  // 2^32 / 1000.
   return kNtpUnitPerMs / params_->slope;
+}
+
+void RtpToNtpEstimator::Reset() {
+  measurements_.clear();
+  params_ = absl::nullopt;
+  consecutive_invalid_samples_ = 0;
+  unwrapper_ = RtpTimestampUnwrapper();
+
+  // Augur: Log reset events to understand when higher layers decide to
+  // retrain the RTP->NTP mapping (e.g., due to RTP epoch changes).
+  static int reset_log_counter = 0;
+  if (++reset_log_counter <= 10 || reset_log_counter % 100 == 0) {
+    RTC_LOG(LS_INFO) << "[Augur-RTCP-RtpToNtp] Reset() called: clearing measurements and parameters"
+                     << ", log_count=" << reset_log_counter;
+  }
 }
 
 }  // namespace webrtc

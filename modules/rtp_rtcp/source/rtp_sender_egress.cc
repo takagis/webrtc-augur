@@ -256,6 +256,12 @@ void RtpSenderEgress::CompleteSendPacket(const Packet& compound_packet,
   // everything else.
   options.is_retransmit = !is_media;
 
+  // Augur: If this is an RTP retransmission packet, hint that it should be
+  // sent over the cellular backup path when dual-link is enabled.
+  if (packet->packet_type() == RtpPacketMediaType::kRetransmission) {
+    options.augur_use_cellular = true;
+  }
+
   // Set Packet id from transport sequence number header extension if it is
   // used. The source of the header extension is
   // RtpPacketToSend::transport_sequence_number(), but the extension is only 16
@@ -368,6 +374,16 @@ std::vector<RtpSequenceNumberMap::Info> RtpSenderEgress::GetSentRtpPacketInfos(
   }
 
   return results;
+}
+
+std::vector<uint16_t> RtpSenderEgress::GetFrameSequenceNumbers(
+    uint32_t timestamp) const {
+  RTC_DCHECK_RUN_ON(worker_queue_);
+  if (!need_rtp_packet_infos_ || !rtp_sequence_number_map_) {
+    return std::vector<uint16_t>();
+  }
+
+  return rtp_sequence_number_map_->GetFrameSequenceNumbers(timestamp);
 }
 
 void RtpSenderEgress::SetFecProtectionParameters(

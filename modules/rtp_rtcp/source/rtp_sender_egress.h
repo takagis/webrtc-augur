@@ -94,6 +94,11 @@ class RtpSenderEgress {
   std::vector<RtpSequenceNumberMap::Info> GetSentRtpPacketInfos(
       rtc::ArrayView<const uint16_t> sequence_numbers) const;
 
+  // Returns all sequence numbers that belong to the frame identified by
+  // `timestamp` (RTP timestamp without offset). If no packets are found,
+  // returns an empty vector.
+  std::vector<uint16_t> GetFrameSequenceNumbers(uint32_t timestamp) const;
+
   void SetFecProtectionParameters(const FecProtectionParams& delta_params,
                                   const FecProtectionParams& key_params);
   std::vector<std::unique_ptr<RtpPacketToSend>> FetchFecPackets();

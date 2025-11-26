@@ -306,6 +306,7 @@ class RTC_EXPORT P2PTransportChannel : public IceTransportInternal,
   void SendPingRequestInternal(Connection* connection);
 
   rtc::NetworkRoute ConfigureNetworkRoute(const Connection* conn);
+  Connection* FindBestConnectionForLinkType(LinkType link_type);
   void SwitchSelectedConnectionInternal(Connection* conn,
                                         IceSwitchReason reason);
   void UpdateTransportState();

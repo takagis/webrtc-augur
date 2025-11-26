@@ -114,6 +114,12 @@ class RemoteEstimatorProxy {
   int64_t packets_with_act_ RTC_GUARDED_BY(&lock_) = 0;
   int64_t last_act_stats_log_ms_ RTC_GUARDED_BY(&lock_) = 0;
   bool act_observed_ RTC_GUARDED_BY(&lock_) = false;
+  
+  // Augur: D2D delay statistics for periodic reporting
+  int64_t last_d2d_stats_log_ms_ RTC_GUARDED_BY(&lock_) = 0;
+  int64_t d2d_delay_sum_ms_ RTC_GUARDED_BY(&lock_) = 0;  // Sum of all D2D delays
+  int64_t d2d_delay_count_ RTC_GUARDED_BY(&lock_) = 0;   // Count of D2D delay calculations
+  int64_t d2d_stall_count_ RTC_GUARDED_BY(&lock_) = 0;   // Count of D2D delays > 1200ms (for comparison with U1 P(stall))
 
   // Augur extension: Frame-level feedback tracking
   // Track packet information for frame grouping and delay calculation
@@ -138,6 +144,26 @@ class RemoteEstimatorProxy {
   // Map: rtp_timestamp -> render_time (at receiver)
   // This is populated when frames are rendered
   std::map<uint32_t, Timestamp> frame_render_times_ RTC_GUARDED_BY(&lock_);
+  
+  // CRITICAL FIX: Map to store ACT capture times by packet RTP timestamp
+  // Key: packet.Timestamp() (from ACT extension)
+  // Value: capture_time from ACT extension
+  // This allows us to match ACT capture times with decodedImage.rtp_timestamp()
+  // when generic_decoder reports capture time, ensuring RTP timestamp consistency
+  std::map<uint32_t, Timestamp> act_capture_times_by_packet_ts_ RTC_GUARDED_BY(&lock_);
+  
+  // Augur: Track frames that have been feedbacked but may need stall_flag update
+  // Key: frame_id (RTP timestamp)
+  // Value: (stall_flag, marker_arrival_time)
+  // Used to check if we need to send an update when d2d_delay_ms is calculated
+  struct FeedbackedFrame {
+    FeedbackedFrame() = delete;
+    FeedbackedFrame(bool stall, Timestamp arrival_time)
+        : stall_flag(stall), marker_arrival_time(arrival_time) {}
+    bool stall_flag;  // The stall_flag that was sent in the first feedback
+    Timestamp marker_arrival_time;  // When marker bit packet arrived
+  };
+  std::map<uint32_t, FeedbackedFrame> feedbacked_frames_ RTC_GUARDED_BY(&lock_);
   
   // Public API to set frame capture time (called from sender side)
   // This should be called when encoding a frame, with the RTP timestamp
@@ -166,6 +192,17 @@ class RemoteEstimatorProxy {
   // Returns delay in milliseconds, or -1 if cannot calculate
   // True E2E delay = render_time - capture_time
   int64_t CalculateEndToEndDelay(uint32_t rtp_timestamp)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(&lock_);
+
+  // Helper function to log detailed D2D timeline breakdown for a single frame.
+  // This is purely for debugging high D2D latency and does not affect behavior.
+  // It logs:
+  //  - capture/render timestamps and total D2D delay (render - capture)
+  //  - first/last packet arrival times for the frame and their span
+  //  - network delay estimates using abs-send-time if available
+  void LogFrameD2DTimeline(uint32_t frame_id,
+                           const std::vector<PacketInfo>& frame_packets,
+                           int64_t d2d_delay_ms)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(&lock_);
 };
 

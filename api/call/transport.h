@@ -36,6 +36,12 @@ struct PacketOptions {
   bool batchable = false;
   // Whether this packet is the last of a batch.
   bool last_packet_in_batch = false;
+
+  // Augur: Hint that this packet (typically a retransmission) should be
+  // sent over the cellular backup path when dual-link is enabled, rather
+  // than using the current primary link. This is only acted upon in Augur
+  // builds that have dual-link support wired up at the transport layer.
+  bool augur_use_cellular = false;
 };
 
 class Transport {

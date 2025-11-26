@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <vector>
 
 #include "absl/types/optional.h"
 
@@ -58,6 +59,10 @@ class RtpSequenceNumberMap final {
                    uint32_t timestamp);
 
   absl::optional<Info> Get(uint16_t sequence_number) const;
+
+  // Returns all sequence numbers associated with the given RTP timestamp.
+  // If no packets are found for the timestamp, returns an empty vector.
+  std::vector<uint16_t> GetFrameSequenceNumbers(uint32_t timestamp) const;
 
   size_t AssociationCountForTesting() const;
 

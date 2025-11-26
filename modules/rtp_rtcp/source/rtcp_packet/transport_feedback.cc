@@ -305,9 +305,60 @@ TransportFeedback::~TransportFeedback() {}
 
 void TransportFeedback::SetFrameFeedbackExtension(uint32_t frame_id,
                                                   bool stall_flag) {
+  // For backward compatibility: set single frame feedback
   has_extension_ = true;
   frame_id_ = frame_id;
   stall_flag_ = stall_flag;
+  frame_feedbacks_.clear();
+  frame_feedbacks_.emplace_back(frame_id, stall_flag);
+}
+
+void TransportFeedback::SetFrameFeedbackExtensions(
+    const std::vector<std::pair<uint32_t, bool>>& frame_feedbacks) {
+  has_extension_ = !frame_feedbacks.empty();
+  has_timestamp_in_extension_ = false;
+  frame_feedbacks_ = frame_feedbacks;
+  frame_feedbacks_with_timestamp_.clear();
+  // Convert to FrameFeedback format (without timestamp)
+  for (const auto& fb : frame_feedbacks) {
+    FrameFeedback frame_fb;
+    frame_fb.frame_id = fb.first;
+    frame_fb.stall_flag = fb.second;
+    frame_fb.stall_timestamp_ms = 0;  // No timestamp in backward compatibility mode
+    frame_feedbacks_with_timestamp_.push_back(frame_fb);
+  }
+  // For backward compatibility: set first frame as single frame feedback
+  if (!frame_feedbacks_.empty()) {
+    frame_id_ = frame_feedbacks_[0].first;
+    stall_flag_ = frame_feedbacks_[0].second;
+  } else {
+    frame_id_ = 0;
+    stall_flag_ = false;
+  }
+}
+
+void TransportFeedback::SetFrameFeedbackExtensionsWithTimestamp(
+    const std::vector<FrameFeedback>& frame_feedbacks) {
+  has_extension_ = !frame_feedbacks.empty();
+  has_timestamp_in_extension_ = true;
+  frame_feedbacks_with_timestamp_ = frame_feedbacks;
+  // Convert to backward compatibility format
+  frame_feedbacks_.clear();
+  for (const auto& fb : frame_feedbacks) {
+    frame_feedbacks_.emplace_back(fb.frame_id, fb.stall_flag);
+  }
+  // For backward compatibility: set first frame as single frame feedback
+  if (!frame_feedbacks_with_timestamp_.empty()) {
+    frame_id_ = frame_feedbacks_with_timestamp_[0].frame_id;
+    stall_flag_ = frame_feedbacks_with_timestamp_[0].stall_flag;
+  } else {
+    frame_id_ = 0;
+    stall_flag_ = false;
+  }
+}
+
+const std::vector<std::pair<uint32_t, bool>>& TransportFeedback::frame_feedbacks() const {
+  return frame_feedbacks_;
 }
 
 void TransportFeedback::SetBase(uint16_t base_sequence,
@@ -429,6 +480,7 @@ bool TransportFeedback::Parse(const CommonHeader& packet) {
   has_extension_ = false;
   frame_id_ = 0;
   stall_flag_ = false;
+  frame_feedbacks_.clear();
 
   if (packet.payload_size_bytes() < kMinPayloadSizeBytes) {
     RTC_LOG(LS_WARNING) << "Buffer too small (" << packet.payload_size_bytes()
@@ -523,15 +575,95 @@ bool TransportFeedback::Parse(const CommonHeader& packet) {
   size_bytes_ = RtcpPacket::kHeaderLength + index;
   RTC_DCHECK_LE(index, end_index);
 
-  // Try parse optional Augur extension tail: Flags(1B) | FrameId(4B)
-  // Flags bit0 = stall_flag
+  // Try parse optional Augur extension tail
+  // Format 1 (backward compatibility): Flags(1B) | FrameId(4B)
+  // Format 2 (multiple frames, no timestamp): Flags(1B) | FrameCount(1B) | [FrameId(4B) | StallFlag(1B)] * count
+  // Format 3 (multiple frames, with timestamp): Flags(1B, bit0=1) | FrameCount(1B) | [FrameId(4B) | StallFlag(1B) | StallTimestamp(8B)] * count
   if (end_index >= index + 5) {
     uint8_t flags = payload[index];
-    stall_flag_ = (flags & 0x01) != 0;
-    frame_id_ = ByteReader<uint32_t>::ReadBigEndian(&payload[index + 1]);
-    has_extension_ = true;
-    index += 5;
-    size_bytes_ = RtcpPacket::kHeaderLength + index;
+    index++;
+    
+    bool has_timestamp = (flags & 0x01) != 0;
+    
+    // Check if this is new format (multiple frames) or old format (single frame)
+    // Old format: flags bit0 = stall_flag (when has_timestamp=false), followed by FrameId(4B)
+    // New format: flags bit0 indicates timestamp presence, followed by FrameCount(1B)
+    if (end_index >= index + 1 && (flags == 0x00 || has_timestamp)) {
+      // Might be new format, check if next byte is reasonable frame count (1-100)
+      uint8_t frame_count = payload[index];
+      size_t expected_size = has_timestamp 
+          ? (1 + frame_count * 13)  // FrameCount(1B) + [FrameId(4B) + StallFlag(1B) + Timestamp(8B)] * count
+          : (1 + frame_count * 5);   // FrameCount(1B) + [FrameId(4B) + StallFlag(1B)] * count
+      
+      if (frame_count > 0 && frame_count <= 100 && end_index >= index + expected_size) {
+        // New format: multiple frames
+        index++;  // Skip frame_count
+        frame_feedbacks_.clear();
+        frame_feedbacks_with_timestamp_.clear();
+        has_timestamp_in_extension_ = has_timestamp;
+        
+        for (uint8_t i = 0; i < frame_count; ++i) {
+          uint32_t frame_id = ByteReader<uint32_t>::ReadBigEndian(&payload[index]);
+          index += 4;
+          bool stall_flag = (payload[index] & 0x01) != 0;
+          index++;
+          
+          int64_t stall_timestamp_ms = 0;
+          if (has_timestamp) {
+            stall_timestamp_ms = ByteReader<int64_t>::ReadBigEndian(&payload[index]);
+            index += 8;
+          }
+          
+          frame_feedbacks_.emplace_back(frame_id, stall_flag);
+          FrameFeedback frame_fb;
+          frame_fb.frame_id = frame_id;
+          frame_fb.stall_flag = stall_flag;
+          frame_fb.stall_timestamp_ms = stall_timestamp_ms;
+          frame_feedbacks_with_timestamp_.push_back(frame_fb);
+        }
+        // Set first frame for backward compatibility
+        if (!frame_feedbacks_.empty()) {
+          frame_id_ = frame_feedbacks_[0].first;
+          stall_flag_ = frame_feedbacks_[0].second;
+        }
+        has_extension_ = true;
+        size_bytes_ = RtcpPacket::kHeaderLength + index;
+      } else {
+        // Old format: single frame (flags bit0 = stall_flag, but flags happened to be 0x00)
+        // This is ambiguous, but we'll treat it as old format if frame_count is invalid
+        index--;  // Go back to flags byte
+        stall_flag_ = (flags & 0x01) != 0;
+        frame_id_ = ByteReader<uint32_t>::ReadBigEndian(&payload[index + 1]);
+        frame_feedbacks_.clear();
+        frame_feedbacks_.emplace_back(frame_id_, stall_flag_);
+        frame_feedbacks_with_timestamp_.clear();
+        FrameFeedback frame_fb;
+        frame_fb.frame_id = frame_id_;
+        frame_fb.stall_flag = stall_flag_;
+        frame_fb.stall_timestamp_ms = 0;
+        frame_feedbacks_with_timestamp_.push_back(frame_fb);
+        has_timestamp_in_extension_ = false;
+        has_extension_ = true;
+        index += 5;
+        size_bytes_ = RtcpPacket::kHeaderLength + index;
+      }
+    } else {
+      // Old format: single frame (flags bit0 = stall_flag)
+      stall_flag_ = (flags & 0x01) != 0;
+      frame_id_ = ByteReader<uint32_t>::ReadBigEndian(&payload[index]);
+      frame_feedbacks_.clear();
+      frame_feedbacks_.emplace_back(frame_id_, stall_flag_);
+      frame_feedbacks_with_timestamp_.clear();
+      FrameFeedback frame_fb;
+      frame_fb.frame_id = frame_id_;
+      frame_fb.stall_flag = stall_flag_;
+      frame_fb.stall_timestamp_ms = 0;
+      frame_feedbacks_with_timestamp_.push_back(frame_fb);
+      has_timestamp_in_extension_ = false;
+      has_extension_ = true;
+      index += 4;
+      size_bytes_ = RtcpPacket::kHeaderLength + index;
+    }
   }
   return true;
 }
@@ -610,7 +742,15 @@ bool TransportFeedback::IsConsistent() const {
     return false;
   }
   // Account for optional extension tail if present.
-  size_t packet_size_with_ext = packet_size + (has_extension_ ? 5 : 0);
+  size_t extension_size = 0;
+  if (has_extension_) {
+    if (frame_feedbacks_.empty()) {
+      extension_size = 5;  // Old format
+    } else {
+      extension_size = 2 + frame_feedbacks_.size() * 5;  // New format
+    }
+  }
+  size_t packet_size_with_ext = packet_size + extension_size;
   if (size_bytes_ != packet_size_with_ext) {
     RTC_LOG(LS_ERROR) << "Rtcp packet size mismatch. Calculated: "
                       << packet_size_with_ext << ". Saved: " << size_bytes_;
@@ -620,13 +760,38 @@ bool TransportFeedback::IsConsistent() const {
 }
 
 size_t TransportFeedback::BlockLength() const {
+  // Calculate extension size
+  size_t extension_size = 0;
+  if (has_extension_) {
+    if (frame_feedbacks_with_timestamp_.empty() && frame_feedbacks_.empty()) {
+      // Backward compatibility: single frame format (Flags(1B) + FrameId(4B))
+      extension_size = 5;
+    } else if (has_timestamp_in_extension_) {
+      // Multiple frames format with timestamp: Flags(1B) + FrameCount(1B) + [FrameId(4B) + StallFlag(1B) + Timestamp(8B)] * count
+      extension_size = 2 + frame_feedbacks_with_timestamp_.size() * 13;
+    } else {
+      // Multiple frames format without timestamp: Flags(1B) + FrameCount(1B) + [FrameId(4B) + StallFlag(1B)] * count
+      extension_size = 2 + frame_feedbacks_.size() * 5;
+    }
+  }
   // Round size_bytes_ up to multiple of 32bits.
-  size_t sz = size_bytes_ + (has_extension_ ? 5 : 0);
+  size_t sz = size_bytes_ + extension_size;
   return (sz + 3) & (~static_cast<size_t>(3));
 }
 
 size_t TransportFeedback::PaddingLength() const {
-  return BlockLength() - (size_bytes_ + (has_extension_ ? 5 : 0));
+  // Calculate extension size
+  size_t extension_size = 0;
+  if (has_extension_) {
+    if (frame_feedbacks_with_timestamp_.empty() && frame_feedbacks_.empty()) {
+      extension_size = 5;
+    } else if (has_timestamp_in_extension_) {
+      extension_size = 2 + frame_feedbacks_with_timestamp_.size() * 13;
+    } else {
+      extension_size = 2 + frame_feedbacks_.size() * 5;
+    }
+  }
+  return BlockLength() - (size_bytes_ + extension_size);
 }
 
 // Serialize packet.
@@ -684,10 +849,42 @@ bool TransportFeedback::Create(uint8_t* packet,
 
   // Serialize optional extension tail.
   if (has_extension_) {
-    uint8_t flags = stall_flag_ ? 0x01 : 0x00;
-    packet[(*position)++] = flags;
-    ByteWriter<uint32_t>::WriteBigEndian(&packet[*position], frame_id_);
-    *position += 4;
+    if (frame_feedbacks_with_timestamp_.empty() && frame_feedbacks_.empty()) {
+      // Backward compatibility: single frame format (Flags(1B) + FrameId(4B))
+      uint8_t flags = stall_flag_ ? 0x01 : 0x00;
+      packet[(*position)++] = flags;
+      ByteWriter<uint32_t>::WriteBigEndian(&packet[*position], frame_id_);
+      *position += 4;
+    } else {
+      // Multiple frames format
+      // Flags: bit0=1 if has timestamp, bit1-7 reserved
+      uint8_t flags = has_timestamp_in_extension_ ? 0x01 : 0x00;
+      packet[(*position)++] = flags;
+      
+      size_t frame_count = has_timestamp_in_extension_ 
+          ? frame_feedbacks_with_timestamp_.size() 
+          : frame_feedbacks_.size();
+      uint8_t frame_count_byte = static_cast<uint8_t>(frame_count);
+      packet[(*position)++] = frame_count_byte;
+      
+      if (has_timestamp_in_extension_) {
+        // Format with timestamp: [FrameId(4B) | StallFlag(1B) | StallTimestamp(8B)] * count
+        for (const auto& feedback : frame_feedbacks_with_timestamp_) {
+          ByteWriter<uint32_t>::WriteBigEndian(&packet[*position], feedback.frame_id);
+          *position += 4;
+          packet[(*position)++] = feedback.stall_flag ? 0x01 : 0x00;
+          ByteWriter<int64_t>::WriteBigEndian(&packet[*position], feedback.stall_timestamp_ms);
+          *position += 8;
+        }
+      } else {
+        // Format without timestamp: [FrameId(4B) | StallFlag(1B)] * count
+        for (const auto& feedback : frame_feedbacks_) {
+          ByteWriter<uint32_t>::WriteBigEndian(&packet[*position], feedback.first);
+          *position += 4;
+          packet[(*position)++] = feedback.second ? 0x01 : 0x00;
+        }
+      }
+    }
   }
 
   if (padding_length > 0) {
@@ -708,6 +905,12 @@ void TransportFeedback::Clear() {
   encoded_chunks_.clear();
   last_chunk_.Clear();
   size_bytes_ = kTransportFeedbackHeaderSizeBytes;
+  has_extension_ = false;
+  has_timestamp_in_extension_ = false;
+  frame_id_ = 0;
+  stall_flag_ = false;
+  frame_feedbacks_.clear();
+  frame_feedbacks_with_timestamp_.clear();
 }
 
 bool TransportFeedback::AddDeltaSize(DeltaSize delta_size) {

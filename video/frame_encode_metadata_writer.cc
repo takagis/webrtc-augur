@@ -102,7 +102,19 @@ void FrameEncodeMetadataWriter::OnEncodeStarted(const VideoFrame& frame) {
   metadata.rtp_timestamp = frame.rtp_timestamp();
   metadata.encode_start_time_ms = rtc::TimeMillis();
   metadata.ntp_time_ms = frame.ntp_time_ms();
-  metadata.timestamp_us = frame.timestamp_us();
+  
+  // CRITICAL FIX: Use wall clock (rtc::TimeUTCMicros) instead of frame.timestamp_us()
+  // which may be monotonic clock. This ensures capture_time is in wall clock timebase.
+  // If frame has ntp_time_ms, use it; otherwise use rtc::TimeUTCMicros().
+  // This is required for accurate D2D delay calculation across devices.
+  if (frame.ntp_time_ms() > 0) {
+    // Use NTP time from frame (wall clock) if available
+    metadata.timestamp_us = frame.ntp_time_ms() * 1000;
+  } else {
+    // Fallback to wall clock (Unix time in microseconds)
+    metadata.timestamp_us = rtc::TimeUTCMicros();
+  }
+  
   metadata.rotation = frame.rotation();
   metadata.color_space = frame.color_space();
   metadata.packet_infos = frame.packet_infos();

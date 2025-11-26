@@ -32,7 +32,7 @@ class E2ELatencyRegistry {
   E2ELatencyRegistry(const E2ELatencyRegistry&) = delete;
   E2ELatencyRegistry& operator=(const E2ELatencyRegistry&) = delete;
 
-  Mutex mutex_;
+  mutable Mutex mutex_;
   CaptureCb capture_cb_ RTC_GUARDED_BY(mutex_);
   RenderCb render_cb_ RTC_GUARDED_BY(mutex_);
 };

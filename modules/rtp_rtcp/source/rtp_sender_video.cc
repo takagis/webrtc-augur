@@ -803,6 +803,26 @@ bool RTPSenderVideo::SendEncodedImage(int payload_type,
         payload_type, codec_type, rtp_timestamp, encoded_image, video_header,
         expected_retransmission_time);
   }
+
+  if (!video_header.absolute_capture_time.has_value() &&
+      encoded_image.ntp_time_ms_ > 0) {
+    AbsoluteCaptureTime act;
+    act.absolute_capture_timestamp =
+        Int64MsToUQ32x32(encoded_image.ntp_time_ms_);
+    act.estimated_capture_clock_offset = 0;
+    video_header.absolute_capture_time = act;
+
+    static int64_t act_from_ntp_log_counter = 0;
+    if (++act_from_ntp_log_counter <= 20 ||
+        act_from_ntp_log_counter % 200 == 0) {
+      RTC_LOG(LS_INFO)
+          << "[Augur-ACT-Send] Using encoded_image.ntp_time_ms_ for ACT: "
+          << "rtp_ts=" << rtp_timestamp
+          << ", ntp_ms=" << encoded_image.ntp_time_ms_
+          << ", log_count=" << act_from_ntp_log_counter;
+    }
+  }
+
   return SendVideo(payload_type, codec_type, rtp_timestamp,
                    encoded_image.CaptureTime(), encoded_image,
                    encoded_image.size(), video_header,

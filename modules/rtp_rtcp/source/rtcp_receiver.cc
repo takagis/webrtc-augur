@@ -263,9 +263,27 @@ absl::optional<TimeDelta> RTCPReceiver::LastRtt() const {
   MutexLock lock(&rtcp_receiver_lock_);
   auto it = rtts_.find(remote_ssrc_);
   if (it == rtts_.end()) {
+    // CRITICAL DIAGNOSTIC: Log why RTT is not available
+    static int last_rtt_not_available_counter = 0;
+    if (++last_rtt_not_available_counter <= 20 || last_rtt_not_available_counter % 100 == 0) {
+      RTC_LOG(LS_INFO) << "[Augur-RTCP-RTT] LastRtt() not available:"
+                       << " remote_ssrc_=" << remote_ssrc_
+                       << ", rtts_.size()=" << rtts_.size()
+                       << " (possible reasons: 1) No RR received yet, 2) RR received but send_time_ntp=0, 3) SSRC mismatch)"
+                       << ", count=" << last_rtt_not_available_counter;
+    }
     return absl::nullopt;
   }
-  return it->second.last_rtt();
+  TimeDelta rtt = it->second.last_rtt();
+  // CRITICAL DIAGNOSTIC: Log successful RTT retrieval
+  static int last_rtt_available_counter = 0;
+  if (++last_rtt_available_counter <= 20 || last_rtt_available_counter % 100 == 0) {
+    RTC_LOG(LS_INFO) << "[Augur-RTCP-RTT] LastRtt() available:"
+                     << " remote_ssrc_=" << remote_ssrc_
+                     << ", rtt=" << rtt.ms() << "ms"
+                     << ", count=" << last_rtt_available_counter;
+  }
+  return rtt;
 }
 
 RTCPReceiver::NonSenderRttStats RTCPReceiver::GetNonSenderRTT() const {
@@ -401,6 +419,13 @@ bool RTCPReceiver::ParseCompoundPacket(rtc::ArrayView<const uint8_t> packet,
         received_blocks[packet_information->remote_ssrc].sender_report = true;
         break;
       case rtcp::ReceiverReport::kPacketType:
+        // CRITICAL DIAGNOSTIC: Log RTCP RR reception
+        static int rr_received_counter = 0;
+        if (++rr_received_counter <= 20 || rr_received_counter % 100 == 0) {
+          RTC_LOG(LS_INFO) << "[Augur-RTCP-RTT] RTCP RR received:"
+                           << " packet_type=" << rtcp::ReceiverReport::kPacketType
+                           << ", count=" << rr_received_counter;
+        }
         valid = HandleReceiverReport(rtcp_block, packet_information);
         break;
       case rtcp::Sdes::kPacketType:
@@ -597,6 +622,20 @@ void RTCPReceiver::HandleReportBlock(const ReportBlock& report_block,
   // If no SR has been received yet, the field is set to zero.
   // Receiver rtp_rtcp module is not expected to calculate rtt using
   // Sender Reports even if it accidentally can.
+  
+  // CRITICAL DIAGNOSTIC: Log RTT calculation status
+  static int rtt_calc_diagnostic_counter = 0;
+  if (++rtt_calc_diagnostic_counter <= 20 || rtt_calc_diagnostic_counter % 100 == 0) {
+    RTC_LOG(LS_INFO) << "[Augur-RTCP-RTT] HandleReportBlock:"
+                     << " source_ssrc=" << report_block.source_ssrc()
+                     << ", local_media_ssrc=" << local_media_ssrc()
+                     << ", remote_ssrc=" << remote_ssrc
+                     << ", send_time_ntp=" << send_time_ntp
+                     << ", will_calculate_rtt=" << (send_time_ntp != 0 ? "yes" : "no")
+                     << " (if no, receiver has not received SR yet)"
+                     << ", count=" << rtt_calc_diagnostic_counter;
+  }
+  
   if (send_time_ntp != 0) {
     uint32_t delay_ntp = report_block.delay_since_last_sr();
     // Local NTP time.
@@ -609,9 +648,45 @@ void RTCPReceiver::HandleReportBlock(const ReportBlock& report_block,
     report_block_data->AddRoundTripTimeSample(rtt);
     if (report_block.source_ssrc() == local_media_ssrc()) {
       rtts_[remote_ssrc].AddRtt(rtt);
+      
+      // CRITICAL DIAGNOSTIC: Log successful RTT calculation
+      static int rtt_calculated_counter = 0;
+      if (++rtt_calculated_counter <= 20 || rtt_calculated_counter % 100 == 0) {
+        RTC_LOG(LS_INFO) << "[Augur-RTCP-RTT] RTT calculated successfully:"
+                         << " source_ssrc=" << report_block.source_ssrc()
+                         << ", remote_ssrc=" << remote_ssrc
+                         << ", rtt=" << rtt.ms() << "ms"
+                         << ", send_time_ntp=" << send_time_ntp
+                         << ", delay_ntp=" << delay_ntp
+                         << ", receive_time_ntp=" << receive_time_ntp
+                         << ", rtt_ntp=" << rtt_ntp
+                         << ", count=" << rtt_calculated_counter;
+      }
+    } else {
+      // CRITICAL DIAGNOSTIC: Log when RTT is calculated but not stored (SSRC mismatch)
+      static int rtt_ssrc_mismatch_counter = 0;
+      if (++rtt_ssrc_mismatch_counter <= 10 || rtt_ssrc_mismatch_counter % 100 == 0) {
+        RTC_LOG(LS_WARNING) << "[Augur-RTCP-RTT] RTT calculated but not stored (SSRC mismatch):"
+                            << " source_ssrc=" << report_block.source_ssrc()
+                            << ", local_media_ssrc=" << local_media_ssrc()
+                            << ", remote_ssrc=" << remote_ssrc
+                            << ", rtt=" << rtt.ms() << "ms"
+                            << " (RTT will not be available via LastRtt())"
+                            << ", count=" << rtt_ssrc_mismatch_counter;
+      }
     }
 
     packet_information->rtt = rtt;
+  } else {
+    // CRITICAL DIAGNOSTIC: Log when RTT cannot be calculated (no SR received)
+    static int rtt_no_sr_counter = 0;
+    if (++rtt_no_sr_counter <= 20 || rtt_no_sr_counter % 100 == 0) {
+      RTC_LOG(LS_WARNING) << "[Augur-RTCP-RTT] Cannot calculate RTT: send_time_ntp=0"
+                         << " (receiver has not received SR from sender yet)"
+                         << ", source_ssrc=" << report_block.source_ssrc()
+                         << ", remote_ssrc=" << remote_ssrc
+                         << ", count=" << rtt_no_sr_counter;
+    }
   }
 
   packet_information->report_block_datas.push_back(*report_block_data);

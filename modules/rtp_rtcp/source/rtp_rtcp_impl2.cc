@@ -442,6 +442,37 @@ ModuleRtpRtcpImpl2::GetSentRtpPacketInfos(
   return rtp_sender_->packet_sender.GetSentRtpPacketInfos(sequence_numbers);
 }
 
+void ModuleRtpRtcpImpl2::AugurRetransmitFrame(uint32_t media_rtp_timestamp) {
+  if (!rtp_sender_) {
+    return;
+  }
+
+  auto closure = [this, media_rtp_timestamp]() {
+    RTC_DCHECK_RUN_ON(worker_queue_);
+
+    std::vector<uint16_t> seq_numbers =
+        rtp_sender_->packet_sender.GetFrameSequenceNumbers(media_rtp_timestamp);
+    if (seq_numbers.empty()) {
+      return;
+    }
+
+    int64_t rtt = rtt_ms();
+    if (rtt == 0) {
+      if (absl::optional<TimeDelta> average_rtt = rtcp_receiver_.AverageRtt()) {
+        rtt = average_rtt->ms();
+      }
+    }
+
+    rtp_sender_->packet_generator.OnReceivedNack(seq_numbers, rtt);
+  };
+
+  if (worker_queue_->IsCurrent()) {
+    closure();
+  } else {
+    worker_queue_->PostTask(SafeTask(task_safety_.flag(), std::move(closure)));
+  }
+}
+
 size_t ModuleRtpRtcpImpl2::ExpectedPerPacketOverhead() const {
   if (!rtp_sender_) {
     return 0;

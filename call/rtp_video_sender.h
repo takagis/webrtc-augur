@@ -154,6 +154,9 @@ class RtpVideoSender : public RtpVideoSenderInterface,
       std::vector<StreamPacketInfo> packet_feedback_vector)
       RTC_LOCKS_EXCLUDED(mutex_) override;
 
+  void AugurRetransmitFrame(uint32_t frame_rtp_timestamp)
+      RTC_LOCKS_EXCLUDED(mutex_);
+
  private:
   bool IsActiveLocked() RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void SetActiveModulesLocked(bool sending)

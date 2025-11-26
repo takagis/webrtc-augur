@@ -70,6 +70,11 @@ struct RTC_EXPORT PacketOptions {
   bool batchable = false;
   // True if this is the last packet of a batch.
   bool last_packet_in_batch = false;
+
+  // Augur: Hint that this packet (typically a retransmission) should be
+  // sent over the cellular backup path when dual-link is enabled, rather
+  // than using the current primary link. Default is false.
+  bool augur_use_cellular = false;
 };
 
 // Provides the ability to receive packets asynchronously. Sends are not

@@ -45,6 +45,13 @@ class RtpToNtpEstimator {
   // Returns estimated rtp_timestamp frequency, or 0 on failure.
   double EstimatedFrequencyKhz() const;
 
+  // Resets all internal state, including stored measurements, regression
+  // parameters and RTP timestamp unwrap history. This is used by
+  // higher-level components (e.g., RemoteNtpTimeEstimator) when a new RTP
+  // epoch or a different stream is detected so that the estimator can be
+  // retrained from fresh RTCP SR samples.
+  void Reset();
+
  private:
   // Estimated parameters from RTP and NTP timestamp pairs in `measurements_`.
   // Defines linear estimation: NtpTime (in units of 1s/2^32) =

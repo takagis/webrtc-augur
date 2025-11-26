@@ -1661,9 +1661,51 @@ int P2PTransportChannel::SendPacket(const char* data,
     error_ = EINVAL;
     return -1;
   }
+
+  Connection* send_connection = selected_connection_;
+  bool augur_wanted_cellular = false;
+  bool augur_used_cellular = false;
+  // Only override the ICE-selected connection when Augur explicitly marks
+  // this packet as a cellular retransmission candidate. Normal media and
+  // control packets continue to use selected_connection_.
+  if (dual_link_enabled_ && dual_link_manager_ && options.augur_use_cellular) {
+    augur_wanted_cellular = true;
+    Connection* cellular = dual_link_manager_->GetCellularConnection();
+    if (cellular) {
+      send_connection = cellular;
+      augur_used_cellular = true;
+    } else {
+      Connection* primary = dual_link_manager_->GetPrimaryConnection();
+      if (primary) {
+        send_connection = primary;
+      }
+    }
+  }
+
+  if (options.augur_use_cellular) {
+    if (!dual_link_enabled_ || !dual_link_manager_) {
+      RTC_LOG(LS_INFO)
+          << "[Augur-U1-Cellular] augur_use_cellular set but dual-link is "
+          << "disabled; using conn_id="
+          << (send_connection ? send_connection->id() : 0)
+          << ", packet_id=" << options.packet_id << ", len=" << len;
+    } else if (augur_used_cellular) {
+      RTC_LOG(LS_INFO) << "[Augur-U1-Cellular] sending via cellular; conn_id="
+                       << (send_connection ? send_connection->id() : 0)
+                       << ", packet_id=" << options.packet_id
+                       << ", len=" << len;
+    } else {
+      RTC_LOG(LS_INFO)
+          << "[Augur-U1-Cellular] augur_use_cellular set but no active "
+          << "cellular connection; using conn_id="
+          << (send_connection ? send_connection->id() : 0)
+          << ", packet_id=" << options.packet_id << ", len=" << len;
+    }
+  }
+
   // If we don't think the connection is working yet, return ENOTCONN
   // instead of sending a packet that will probably be dropped.
-  if (!ReadyToSend(selected_connection_)) {
+  if (!ReadyToSend(send_connection)) {
     error_ = ENOTCONN;
     return -1;
   }
@@ -1673,10 +1715,10 @@ int P2PTransportChannel::SendPacket(const char* data,
   rtc::PacketOptions modified_options(options);
   modified_options.info_signaled_after_sent.packet_type =
       rtc::PacketType::kData;
-  int sent = selected_connection_->Send(data, len, modified_options);
+  int sent = send_connection->Send(data, len, modified_options);
   if (sent <= 0) {
     RTC_DCHECK(sent < 0);
-    error_ = selected_connection_->GetError();
+    error_ = send_connection->GetError();
     return sent;
   }
 
@@ -1831,10 +1873,19 @@ bool P2PTransportChannel::PruneConnections(
   for (const Connection* conn : connections) {
     // 如果启用了双链路且这是蜂窝链路，则强制不修剪
     if (dual_link_enabled_ && dual_link_manager_) {
-      if (conn && conn->GetLinkType() == LinkType::kCellular) {
-        RTC_LOG(LS_INFO) << "[DualLink] Skip pruning for Cellular connection: "
-                         << conn->ToString();
-        continue;
+      if (conn) {
+        if (conn->GetLinkType() == LinkType::kCellular) {
+          RTC_LOG(LS_INFO)
+              << "[DualLink] Skip pruning for Cellular connection: "
+              << conn->ToString();
+          continue;
+        }
+        if (conn->GetLinkType() == LinkType::kWiFi) {
+          RTC_LOG(LS_INFO)
+              << "[DualLink] Skip pruning for WiFi connection: "
+              << conn->ToString();
+          continue;
+        }
       }
     }
     FromIceController(conn)->Prune();
@@ -1857,6 +1908,70 @@ rtc::NetworkRoute P2PTransportChannel::ConfigureNetworkRoute(
           .packet_overhead =
               conn->local_candidate().address().ipaddr().overhead() +
               GetProtocolOverhead(conn->local_candidate().protocol())};
+}
+
+Connection* P2PTransportChannel::FindBestConnectionForLinkType(
+    LinkType link_type) {
+  RTC_DCHECK_RUN_ON(network_thread_);
+
+  Connection* best = nullptr;
+  for (Connection* conn : connections_) {
+    if (!conn) {
+      continue;
+    }
+    if (conn->GetLinkType() != link_type) {
+      continue;
+    }
+    if (conn->pruned()) {
+      continue;
+    }
+    if (!conn->writable()) {
+      continue;
+    }
+
+    if (!best) {
+      best = conn;
+      continue;
+    }
+
+    // Prefer the ICE selected connection if both are of the same link type
+    // and writable.
+    bool best_is_selected = (best == selected_connection_);
+    bool conn_is_selected = (conn == selected_connection_);
+    if (best_is_selected != conn_is_selected) {
+      if (conn_is_selected) {
+        best = conn;
+      }
+      continue;
+    }
+
+    // Prefer connections with RTT samples; among them, prefer lower RTT.
+    int best_rtt_samples = best->rtt_samples();
+    int conn_rtt_samples = conn->rtt_samples();
+    if (conn_rtt_samples > 0 && best_rtt_samples == 0) {
+      best = conn;
+      continue;
+    }
+    if (best_rtt_samples > 0 && conn_rtt_samples == 0) {
+      continue;
+    }
+    if (best_rtt_samples > 0 && conn_rtt_samples > 0) {
+      if (conn->rtt() < best->rtt()) {
+        best = conn;
+        continue;
+      }
+    }
+
+    // Fall back to network cost as a tie breaker (lower is better).
+    uint32_t best_cost = best->ComputeNetworkCost();
+    uint32_t conn_cost = conn->ComputeNetworkCost();
+    if (conn_cost < best_cost) {
+      best = conn;
+      continue;
+    }
+  }
+
+  return best;
 }
 
 void P2PTransportChannel::SwitchSelectedConnection(
@@ -2174,34 +2289,40 @@ void P2PTransportChannel::OnConnectionStateChange(Connection* connection) {
       }
       // Check if this is our WiFi connection
       if (dual_link_manager_->GetWiFiConnectionId() == connection->id()) {
-        RTC_LOG(LS_INFO) << "[DualLink] WiFi connection pruned, ID=" << connection->id();
-        // WiFi connection can be cleared if pruned (we don't use it for PING)
-        dual_link_manager_->ClearConnection(connection);
+        RTC_LOG(LS_INFO)
+            << "[DualLink] WiFi connection pruned (kept for monitoring), ID="
+            << connection->id();
+        // Do not clear WiFi connection here: in dual-link mode we keep WiFi
+        // as a candidate path for probing/RTT measurement and potential
+        // switch-back. Actual sending decisions are controlled by
+        // DualLinkStateManager::primary_link_ and pruned/writable checks.
       }
-    } else {
-      // Connection is not pruned - check if we need to set or update cellular connection
-      if (connection->GetLinkType() == LinkType::kCellular) {
-        // If this is a cellular connection and it's writable, set it
-        if (connection->writable()) {
-          // Only set if we don't have a cellular connection, or if this one is better
-          uint32_t current_cellular_id = dual_link_manager_->GetCellularConnectionId();
-          if (current_cellular_id == 0 || current_cellular_id == connection->id()) {
-            // Only update if it's a different connection or we don't have one
-            if (current_cellular_id != connection->id()) {
-              dual_link_manager_->SetCellularConnection(connection);
-              RTC_LOG(LS_INFO) << "[DualLink] Cellular connection became writable, setting: ID=" 
-                               << connection->id();
-            }
-            // Start PING if not already started (don't restart if already running)
-            if (!dual_link_manager_->IsPeriodicPingEnabled() && 
-                dual_link_manager_->HasCellularConnection()) {
-              RTC_LOG(LS_VERBOSE) << "[DualLink-PING] Cellular connection writable, starting periodic PING";
-              dual_link_manager_->StartPeriodicPing();
-            }
-            // Don't send immediate PING here - let the periodic task handle it
-            // This prevents duplicate PINGs and ensures consistent timing
-          }
-        }
+    }
+
+    // Re-evaluate best WiFi and Cellular connections based on current ICE state.
+    Connection* best_wifi = FindBestConnectionForLinkType(LinkType::kWiFi);
+    Connection* best_cell = FindBestConnectionForLinkType(LinkType::kCellular);
+
+    uint32_t current_wifi_id = dual_link_manager_->GetWiFiConnectionId();
+    uint32_t current_cell_id = dual_link_manager_->GetCellularConnectionId();
+
+    if (best_wifi && best_wifi->id() != current_wifi_id) {
+      dual_link_manager_->SetWiFiConnection(best_wifi);
+      RTC_LOG(LS_INFO) << "[DualLink] Rebinding WiFi connection to best candidate, ID="
+                       << best_wifi->id();
+    }
+
+    if (best_cell && best_cell->id() != current_cell_id) {
+      dual_link_manager_->SetCellularConnection(best_cell);
+      RTC_LOG(LS_INFO) << "[DualLink] Rebinding Cellular connection to best candidate, ID="
+                       << best_cell->id();
+
+      // Ensure periodic PING is running when we have a usable cellular path.
+      if (!dual_link_manager_->IsPeriodicPingEnabled() &&
+          dual_link_manager_->HasCellularConnection()) {
+        RTC_LOG(LS_VERBOSE)
+            << "[DualLink-PING] Best Cellular connection available, starting periodic PING";
+        dual_link_manager_->StartPeriodicPing();
       }
     }
   }
